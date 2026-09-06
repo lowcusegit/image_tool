@@ -1,0 +1,4 @@
+opencv-python
+numpy
+Pillow
+imagehash # imagehash (for the pHash implementation in a later phase)
