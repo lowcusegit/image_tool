@@ -1,10 +1,10 @@
-This is the final summary of your completed project. You have successfully built a robust, full-stack image analysis tool that moves from simple file operations to advanced computer vision matching.
+Tis project is assisted by AI but revised and tested by human, included this summary. This is the final summary of the image tool project, to build a robust, full-stack image analysis tool that moves from simple file operations to advanced computer vision matching.
 
 ---
 
 ## 1. Final Project Summary: Image Management Tool
 
-This project is a modular Python application designed to analyze a local folder of images for visual duplicates and perform semantic similarity searches.
+This project is a modular Python application designed to analyze a local folder of images for visual duplicates (and perform semantic similarity searches, features to add in the).
 
 ### 📂 Project Structure
 The project is organized into a clean package structure, which is essential for scalability.
@@ -58,6 +58,13 @@ To transition this prototype into a production-grade, enterprise-level tool, the
 ### 4. User Experience (UX)
 *   **Interactive CLI:** Use a library like `Click` or `Typer` to create a professional, intuitive Command Line Interface for users to easily specify paths, thresholds, and run different modes (e.g., `python main.py --search <query_image>`).
 *   **Visualization:** Implement a simple interface (using **Streamlit** or **Flask**) to allow users to visually inspect the found matches side-by-side.
+
+### 5. Feedback and Comment After Test
+*   **Speed** Speed of pHash drops as image size increase.
+*   **Location** Only search within a specific folder. Recursively search the subfolders would be implemented.
+*   **Image Format Supported** Current implementation limit the supported formats by the image file extensions ['.png', '.jpg', '.jpeg', 'webp'] in the file listing process. The supported formats for Pillow and OpenCV are far more than these.
+*   **Database** In addition to Search efficience and Persistent Storage mentioned above, the attributes to be stored should be revised to support new features. Currently only store the basename, the SIFT keypoints and descriptors of image files. A complete path of the images would replace the basename. Other information for search or query such as pHash and vector embeddings (sementic search in future) should also be included. Image meta data, like date, resolution and disk size, would also be interested by the user, when duplicate images found.
+*   **Result Presentation** In additional to User Experience mentioned above, Result Presentation should be improved. One is that duplicate images would be better to be presented in groups rather than pairs, especially when an image is duplicate to multiple images, and those images are duplicate to each other. Second is that the similar images being presented should be limited to a number, say default would be the top 10.
 
 ---
 **Conclusion:** You now have a powerful, fully functional foundation for a state-of-the-art image similarity search engine. The path for improvement lies in moving from prototype functionality to production-grade performance, primarily through **ANN indexing** and the potential adoption of **Deep Learning embeddings** for semantic search.
