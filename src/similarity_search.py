@@ -1,141 +1,223 @@
 # image_tool/src/similarity_search.py
 
-# image_tool/src/similarity_search.py (UPDATED)
+from __future__ import annotations
 
-# image_tool/src/similarity_search.py
+from dataclasses import dataclass
+from pathlib import Path
 
-import os
-import numpy as np
-from typing import List, Dict, Tuple
-from image_hasher import calculate_phash
-from sift_extractor import extract_sift_features
 import cv2
+import numpy as np
 
-# Configuration
-# Threshold for Lowe's Ratio Test: A common value is 0.7 to 0.8
-RATIO_THRESHOLD = 0.8 
-# Minimum number of good matches required for an image to be considered similar
-MIN_MATCHES_FOR_SIMILARITY = 5 
+from image_models import ImageFeatureDatabase as RecordDatabase
+from image_models import ImageMetadata, ImageRecord
+from sift_extractor import extract_sift_features
 
-class ImageFeatureDatabase:
-    """
-    Manages the storage and search functionality for image features.
-    """
-    def __init__(self):
-        # Stores image_filename -> (keypoints, descriptors)
-        self.database: Dict[str, Tuple[List[np.float32], np.ndarray]] = {}
 
-    def add_image_to_database(self, image_path: str, keypoints: List[np.float32], descriptors: np.ndarray):
-        """Stores the extracted SIFT data."""
-        self.database[os.path.basename(image_path)] = (keypoints, descriptors)
-        print(f"Database updated with: {os.path.basename(image_path)}")
+RATIO_THRESHOLD = 0.8
+MIN_MATCHES_FOR_SIMILARITY = 5
 
-    def _euclidean_distance(self, vec1: np.ndarray, vec2: np.ndarray) -> float:
-        """Calculates the Euclidean distance between two descriptor vectors."""
-        return np.linalg.norm(vec1 - vec2)
 
-    def find_best_matches(self, query_descs: np.ndarray, db_descs: np.ndarray) -> List[Dict]:
-        """
-        Finds the best matches between two descriptor arrays using a brute-force approach
-        and applies Lowe's Ratio Test for filtering.
-        """
-        if query_descs.shape[0] == 0 or db_descs.shape[0] == 0:
+@dataclass(frozen=True)
+class SpatialVerificationResult:
+    verified: bool
+    inlier_count: int
+    inlier_ratio: float
+    homography: np.ndarray | None = None
+
+
+class ImageFeatureDatabase(RecordDatabase):
+    def __init__(
+        self,
+        *,
+        ratio_threshold: float = RATIO_THRESHOLD,
+        minimum_matches: int = MIN_MATCHES_FOR_SIMILARITY,
+        require_ransac: bool = False,
+        ransac_threshold: float = 3.0,
+        minimum_inliers: int = 4,
+    ):
+        super().__init__()
+        self.ratio_threshold = ratio_threshold
+        self.minimum_matches = minimum_matches
+        self.require_ransac = require_ransac
+        self.ransac_threshold = ransac_threshold
+        self.minimum_inliers = minimum_inliers
+
+    def add_image_to_database(
+        self,
+        image_path: str | Path,
+        keypoints: list[cv2.KeyPoint] | None,
+        descriptors: np.ndarray | None,
+    ) -> ImageRecord:
+        path = Path(image_path).expanduser().resolve()
+        record = ImageRecord(
+            metadata=ImageMetadata.from_path(path, path.parent),
+            keypoints=keypoints,
+            descriptors=descriptors,
+        )
+        self.add_record(record)
+        return record
+
+    def find_best_matches(
+        self,
+        query_descs: np.ndarray,
+        db_descs: np.ndarray,
+        *,
+        ratio_threshold: float | None = None,
+    ) -> list[cv2.DMatch]:
+        query = _descriptor_array(query_descs)
+        database = _descriptor_array(db_descs)
+        if query is None or database is None or query.shape[0] == 0 or database.shape[0] < 2:
+            return []
+        if query.shape[1] != database.shape[1]:
             return []
 
-        # Use Brute-Force Matcher (BFMatcher) from OpenCV
         matcher = cv2.BFMatcher(cv2.NORM_L2, crossCheck=False)
-        
-        # Find the top 2 matches for every query descriptor
-        matches = matcher.knnMatch(query_descs, db_descs, k=2)
-        
-        good_matches = []
+        neighbor_count = min(2, database.shape[0])
+        matches = matcher.knnMatch(query, database, k=neighbor_count)
+        threshold = self.ratio_threshold if ratio_threshold is None else ratio_threshold
+        good_matches: list[cv2.DMatch] = []
 
-        # Apply Lowe's Ratio Test
-        for m, n in matches:
-            # REVISION 2: Using the user's suggested formula for the ratio check
-            if m.distance < n.distance * RATIO_THRESHOLD:
-                good_matches.append(m)
-
+        for match_group in matches:
+            if len(match_group) < 2:
+                continue
+            best, second = match_group[0], match_group[1]
+            if best.distance < second.distance * threshold:
+                good_matches.append(best)
         return good_matches
 
+    def verify_spatial_matches(
+        self,
+        query_keypoints: list[cv2.KeyPoint],
+        candidate_keypoints: list[cv2.KeyPoint],
+        matches: list[cv2.DMatch],
+        *,
+        ransac_threshold: float | None = None,
+        minimum_inliers: int | None = None,
+    ) -> SpatialVerificationResult:
+        required_inliers = self.minimum_inliers if minimum_inliers is None else minimum_inliers
+        if len(matches) < 4 or len(query_keypoints) < 4 or len(candidate_keypoints) < 4:
+            return SpatialVerificationResult(False, 0, 0.0, None)
 
-    def search_similarity(self, query_image_path: str) -> List[Dict]:
-        """
-        Searches the database for images similar to the query image using
-        Lowe's Ratio Test for filtering.
-        
-        Returns:
-            A list of dictionaries containing the filename, match ratio, 
-            average distance, and composite score, sorted by lowest score (best match).
-        """
-        # 1. Extract features from the query image
-        q_kpts, q_descs = extract_sift_features(query_image_path)
-        
-        if q_descs is None:
+        source_points = np.float32(
+            [query_keypoints[match.queryIdx].pt for match in matches]
+        )
+        destination_points = np.float32(
+            [candidate_keypoints[match.trainIdx].pt for match in matches]
+        )
+        threshold = self.ransac_threshold if ransac_threshold is None else ransac_threshold
+        try:
+            homography, mask = cv2.findHomography(
+                source_points,
+                destination_points,
+                cv2.RANSAC,
+                threshold,
+            )
+        except cv2.error:
+            return SpatialVerificationResult(False, 0, 0.0, None)
+
+        if homography is None or mask is None:
+            return SpatialVerificationResult(False, 0, 0.0, None)
+        inlier_count = int(np.count_nonzero(mask))
+        return SpatialVerificationResult(
+            verified=inlier_count >= required_inliers,
+            inlier_count=inlier_count,
+            inlier_ratio=inlier_count / len(matches),
+            homography=homography,
+        )
+
+    def search_similarity(
+        self,
+        query_image_path: str | Path,
+        *,
+        top_n: int | None = 10,
+        minimum_matches: int | None = None,
+        ratio_threshold: float | None = None,
+        require_ransac: bool | None = None,
+    ) -> list[dict[str, object]]:
+        if top_n is not None and top_n < 0:
+            raise ValueError("top_n must be non-negative or None")
+        query_path = Path(query_image_path).expanduser().resolve()
+        query_keypoints, query_descriptors = extract_sift_features(query_path)
+        query_array = _descriptor_array(query_descriptors)
+        if query_array is None or query_array.shape[0] == 0:
             return []
 
-        results = []
-        
-        # 2. Iterate through the entire database
-        for db_filename, (db_kpts, db_descs) in self.database.items():
-            # Skip searching against itself
-            if db_filename == os.path.basename(query_image_path):
+        required_matches = (
+            self.minimum_matches if minimum_matches is None else minimum_matches
+        )
+        use_ransac = self.require_ransac if require_ransac is None else require_ransac
+        results: list[dict[str, object]] = []
+
+        for record in self.records():
+            if record.path == query_path:
+                continue
+            candidate_array = _descriptor_array(record.descriptors)
+            if candidate_array is None or candidate_array.shape[0] == 0:
                 continue
 
-            # 3. Find potential matches using the robust matching method
-            matches = self.find_best_matches(q_descs, db_descs)
-            
-            if matches:
-                num_good_matches = len(matches)
-                num_query_matches = q_descs.shape[0]
-                
-                # Calculate metrics
-                avg_distance = np.mean([m.distance for m in matches])
-                # Match Ratio: (Number of good matches) / (Total descriptors in query)
-                match_ratio = num_good_matches / num_query_matches
-                
-                # REVISION 3: Composite Score Calculation
-                # Lower score is better. Score = (Average Distance) / (Match Ratio)
-                # This prioritizes images that have both a small distance AND a high match ratio.
-                composite_score = avg_distance / match_ratio
+            matches = self.find_best_matches(
+                query_array,
+                candidate_array,
+                ratio_threshold=ratio_threshold,
+            )
+            if len(matches) < required_matches:
+                continue
 
-                results.append({
-                    'filename': db_filename,
-                    'good_matches_count': num_good_matches,
-                    'ratio': match_ratio,
-                    'distance_avg': avg_distance,
-                    'composite_score': composite_score
-                })
+            verification = SpatialVerificationResult(False, 0, 0.0, None)
+            if use_ransac:
+                verification = self.verify_spatial_matches(
+                    query_keypoints,
+                    record.keypoints or [],
+                    matches,
+                )
+                if not verification.verified:
+                    continue
 
-        # 4. Sort results by the composite score in ASCENDING order
-        results.sort(key=lambda x: x['composite_score'])
-        
-        return results
+            good_match_count = len(matches)
+            match_ratio = good_match_count / query_array.shape[0]
+            average_distance = float(
+                np.mean([match.distance for match in matches])
+            )
+            composite_score = average_distance / match_ratio
+            results.append(
+                {
+                    "path": str(record.path),
+                    "relative_path": str(record.metadata.relative_path),
+                    "filename": record.metadata.filename,
+                    "good_matches_count": good_match_count,
+                    "ratio": match_ratio,
+                    "distance_avg": average_distance,
+                    "composite_score": composite_score,
+                    "ransac_verified": verification.verified,
+                    "ransac_inliers": verification.inlier_count,
+                    "ransac_ratio": verification.inlier_ratio,
+                }
+            )
+        if use_ransac:
+            results.sort(
+                key=lambda result: (
+                    float(-result["ransac_inliers"]), #the more inliers, the better
+                    float(result["composite_score"]), #lower composite score is better
+                    str(result["path"]).casefold(),
+                )
+            )
+        else:
+            results.sort(
+                key=lambda result: (
+                    float(result["composite_score"]),
+                    str(result["path"]).casefold(),
+                )
+            )
+        return results if top_n is None else results[:top_n]
 
-# --- Example Usage ---
-if __name__ == '__main__':
 
-    db = ImageFeatureDatabase()
-    db_image_path = ["image_tool\\test_image\\438831282.jpg", "image_tool\\test_image\\549874944.jpg"]
-
-    for img_path in db_image_path:
-        kpts, descs = extract_sift_features(img_path)
-        db.add_image_to_database(img_path, kpts, descs)
-
-    
-    results = db.search_similarity("./test_image/test_image.jpg")
-    for res in results:
-        # print(f"Filename: {res['filename']}, Score: {res['similarity_score']:.4f}")
-        print(f"Filename: {res['filename']}, Good Matches: {res['good_matches_count']}, Match Ratio: {res['ratio']:.4f}, Avg Distance: {res['distance_avg']:.4f}, Composite Score: {res['composite_score']:.4f}")
-
-    # This block is for demonstration and requires the database to be populated first.
-    
-    # Example: Setup
-    # db = ImageFeatureDatabase()
-    # db.add_image_to_database("path/to/image1.jpg", kpts1, descs1)
-    # db.add_image_to_database("path/to/image2.jpg", kpts2, descs2)
-    
-    # results = db.search_similarity("path/to/query_image.jpg")
-    # for res in results:
-    #     print(f"Filename: {res['filename']}, Score: {res['similarity_score']:.4f}")
-    # pass
+def _descriptor_array(descriptors: np.ndarray | None) -> np.ndarray | None:
+    if descriptors is None:
+        return None
+    try:
+        array = np.asarray(descriptors, dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if array.ndim != 2:
+        return None
+    return array

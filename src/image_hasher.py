@@ -1,56 +1,65 @@
 # image_tool/src/image_hasher.py
 
-from PIL import Image
-import imagehash
+from __future__ import annotations
+
+from pathlib import Path
 from typing import Optional
 
-def calculate_phash(image_path: str) -> Optional[imagehash.ImageHash]:
-    """
-    Loads an image and calculates its Perceptual Hash (pHash).
+import imagehash
+from PIL import Image, ImageOps
+
+
+def calculate_phash(
+    image_path: str | Path,
+    *,
+    hash_size: int = 8,
+    max_dimension: int = 512,
+) -> Optional[imagehash.ImageHash]:
+    """Calculate a perceptual hash from a bounded-size image representation.
+
+    The source image is orientation-corrected and resized so that neither
+    dimension exceeds *max_dimension* before hashing. This keeps processing
+    time predictable for large images while retaining the standard pHash
+    behavior for ordinary inputs.
 
     Args:
-        image_path: The full path to the image file.
+        image_path: Path to the image file.
+        hash_size: Number of bits per pHash dimension.
+        max_dimension: Maximum width or height used for hashing, or ``None``
+            to hash the source dimensions.
 
     Returns:
-        An imagehash.ImageHash object if successful, None otherwise.
+        An ``ImageHash`` when the image can be read and hashed, otherwise
+        ``None``.
     """
+    if hash_size <= 0:
+        return None
+    if max_dimension is not None and max_dimension <= 0:
+        return None
+
+    path = Path(image_path).expanduser()
+    if not path.is_file():
+        return None
+
     try:
-        img = Image.open(image_path)
-        # pHash calculates the hash. We use 'phash' which is the standard perceptual hash.
-        phash = imagehash.phash(img)
-        return phash
-    except FileNotFoundError:
-        print(f"Error: File not found at {image_path}")
-        return None
-    except Exception as e:
-        print(f"Error processing image {image_path}: {e}")
+        with Image.open(path) as source:
+            image = ImageOps.exif_transpose(source)
+            image.load()
+            if max_dimension is not None:
+                image.thumbnail(
+                    (max_dimension, max_dimension),
+                    Image.Resampling.LANCZOS,
+                )
+            if image.mode not in ('RGB', 'L'):
+                image = image.convert('RGB')
+            return imagehash.phash(image, hash_size=hash_size)
+    except (OSError, SyntaxError, ValueError, TypeError):
         return None
 
-def get_hamming_distance(hash1: imagehash.ImageHash, hash2: imagehash.ImageHash) -> int:
-    """
-    Calculates the Hamming distance between two image hashes.
-    The Hamming distance is the number of differing bits between two hashes.
-    """
+
+def get_hamming_distance(
+    hash1: imagehash.ImageHash,
+    hash2: imagehash.ImageHash,
+) -> int:
+    """Return the number of differing bits between two image hashes."""
     return hash1 - hash2
-    # In imagehash, subtracting two ImageHash objects returns their Hamming distance.
-    # This method is highly optimized and efficient.
-
-if __name__ == '__main__':
-    # Simple test block for the hasher
-    print("--- Testing Perceptual Hasher ---")
-    
-    # NOTE: This requires a real image file.
-    DUMMY_IMAGE_PATH = "test_image.jpg" 
-    
-    print(f"Attempting to calculate hash for: {DUMMY_IMAGE_PATH}")
-    
-    phash_result = calculate_phash(DUMMY_IMAGE_PATH)
-    
-    if phash_result:
-        print(f"Hash calculated successfully! Hash type: {type(phash_result)}")
-        print(f"Hash Value (first 8 chars): {str(phash_result)[:8]}...")
-        
-        # To truly test the distance, we would need a second image hash, 
-        # but this confirms the core logic of pHash generation is working.
-    else:
-        print(f"Failed to calculate hash. Please ensure '{DUMMY_IMAGE_PATH}' exists.")
