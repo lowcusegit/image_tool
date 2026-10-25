@@ -11,28 +11,35 @@ The project is organized into a clean package structure, which is essential for 
 
 ```
 image_tool/
-├── requirements.txt      # Lists: opencv-python, numpy, Pillow, imagehash
+├── requirements.txt      # Core: opencv-python, numpy, Pillow, imagehash · Optional: qdrant-client · Dev: pytest
 ├── test_image/           # Input folder for all images to be analyzed
-├── tests/                # Automated test suite (pytest)
+├── tests/                # Automated test suite (pytest) — 61 tests
 ├── src/
-│   ├── __init__.py        # Makes 'src' a Python package
-│   ├── image_loader.py    # Loads images using Pillow with EXIF handling and size limits.
+│   ├── __init__.py        # Makes 'src' a Python package; configures image_tool logger
+│   ├── feature_store.py   # SQLite-backed persistent store for ImageRecord objects
+│   ├── image_loader.py    # Loads images using Pillow with EXIF handling, size limits, and symlink policy.
 │   ├── image_hasher.py    # Implements Perceptual Hashing (pHash) with bounded dimension processing.
 │   ├── image_models.py    # ImageMetadata, ImageRecord, ImageFeatureDatabase, DatabaseBuildResult.
 │   ├── sift_extractor.py  # Implements SIFT (Scale-Invariant Feature Transform).
 │   ├── duplicate_finder.py # Scans folder, groups duplicate images via pHash connected components.
 │   ├── similarity_search.py # Manages SIFT matching, Lowe's Ratio Test, RANSAC verification, and composite scoring.
-│   └── main.py           # Orchestrates the entire workflow.
+│   ├── vector_index.py    # Abstract VectorIndex interface and BruteForceIndex implementation.
+│   ├── qdrant_index.py    # Optional Qdrant-backed vector index for ANN candidate retrieval.
+│   ├── benchmark.py       # Benchmark suite for scan, build, pHash, SIFT performance measurement.
+│   └── main.py           # Orchestrates the entire workflow with incremental build support.
 ```
 
 ### ⚙️ System Flow and Logic
-1.  **Database Build:** `main.py` calls `build_feature_database`. This iterates through every image, uses `image_loader.py` to open it, and uses `sift_extractor.py` to generate a unique 128-D SIFT descriptor for each image. Each image is stored as an `ImageRecord` with metadata (path, size, dimensions, format, timestamps) and features (pHash, SIFT keypoints/descriptors).
-2.  **Duplicate Detection (Phase 1):** `run_duplicate_check` uses `duplicate_finder.py` to calculate the **Perceptual Hash (pHash)** of every image and compares their Hamming distances against a configurable threshold. Connected components are built so that transitive duplicates (A≈B and B≈C) are presented as a single group. Results are limited to the top N groups by default.
-3.  **Similarity Search (Phase 2):** `run_similarity_search` queries the database using the SIFT descriptors from a query image. It uses `similarity_search.py` to perform the following steps:
-    *   **Brute-Force Matching:** Compares query descriptors against all database descriptors.
+1.  **Database Build:** `main.py` calls `build_feature_database`. In **incremental mode** (default), files whose size and modification time have not changed since the last build are skipped; files deleted from disk are removed from the index. For each image, `image_loader.py` opens it with EXIF handling, `sift_extractor.py` generates a 128-D SIFT descriptor, and `image_hasher.py` computes a bounded pHash. Each image is stored as an `ImageRecord` with metadata (path, relative path, size, dimensions, format, timestamps) and features (pHash, SIFT keypoints/descriptors).
+2.  **Persistent Storage:** `FeatureStore` in `src/feature_store.py` backs all records with SQLite (WAL mode). `ImageFeatureDatabase` wraps it in memory for the default workflow; a `QdrantIndex` (optional, `src/qdrant_index.py`) can be passed for ANN candidate retrieval.
+3.  **Duplicate Detection (Phase 1):** `run_duplicate_check` uses `duplicate_finder.py` to calculate the **Perceptual Hash (pHash)** of every image and compares their Hamming distances against a configurable threshold. Connected components are built so that transitive duplicates (A≈B and B≈C) are presented as a single group. Results are limited to the top N groups by default.
+4.  **Similarity Search (Phase 2):** `run_similarity_search` queries the database using the SIFT descriptors from a query image. It uses `similarity_search.py` to perform the following steps:
+    *   **Candidate Retrieval:** If a `vector_index` is configured (e.g. Qdrant), ANN returns top-K candidates; otherwise all database records are scanned.
+    *   **Brute-Force Matching:** Compares query descriptors against candidate descriptors using `BFMatcher`.
     *   **Lowe's Ratio Test:** Filters out "bad" matches, ensuring high confidence in potential similarities.
     *   **RANSAC Verification (optional):** Estimates a geometric transformation (homography) between matched keypoints to verify spatial consistency.
     *   **Composite Scoring:** Calculates a final score based on **Average Distance / Match Ratio**, providing a nuanced measure of similarity (lower is better). Results are limited to the top N matches by default.
+5.  **Benchmarks:** `src/benchmark.py` provides callable functions (`benchmark_scan`, `benchmark_build`, `benchmark_phash`, `benchmark_sift`) that measure duration and peak memory via `tracemalloc`, runnable as CLI or pytest tests.
 
 ### ✅ Accomplishments
 
@@ -47,7 +54,13 @@ image_tool/
 *   **Path-Based Records:** `ImageMetadata` stores complete absolute paths, relative paths, file size, dimensions, format, and timestamps.
 *   **Duplicate Groups:** Connected-component grouping replaces pairwise output; top-N limiting is supported.
 *   **Path-Safe Similarity Search:** Query image is excluded by normalized absolute path; `MIN_MATCHES_FOR_SIMILARITY` is enforced; RANSAC is available as an optional verification step.
-*   **Automated Tests:** 24 pytest tests cover all core functionality using generated images — no external fixtures required.
+*   **SQLite Persistence:** `FeatureStore` provides a persistent SQLite-backed store for `ImageRecord` objects, with WAL mode and schema version tracking.
+*   **Incremental Rebuild:** `build_feature_database()` supports incremental mode — unchanged files (by size+mtime signature) are skipped; deleted files are removed.
+*   **Resource Safety:** Symlink avoidance by default, `max_pixels` limits in `load_image()`, graceful permission error handling.
+*   **Vector Index Abstraction:** `VectorIndex` ABC with `BruteForceIndex` for small datasets; optional `QdrantIndex` for ANN candidate retrieval with graceful fallback.
+*   **Benchmark Suite:** `benchmark.py` provides measurable benchmarks for scan, build, pHash, and SIFT performance with memory tracking.
+*   **Structured Logging:** `image_tool` logger with console output by default; optional file logging via `--log-file` CLI flag.
+*   **Automated Tests:** 61 pytest tests cover all core functionality using generated images — no external fixtures required.
 
 ---
 
@@ -69,15 +82,15 @@ Implemented features:
 - RANSAC spatial verification (Feature 4.3)
 - Path-safe similarity search with top-N results (Feature 4.4)
 
-### Release 2 — Production data layer: **NOT STARTED**
+### Release 2 — Production data layer: **COMPLETE** ✅
 
-Planned features:
-- SQLite feature store (Feature 5.1)
-- Incremental rebuild and cache invalidation (Feature 5.2)
-- Optional FAISS ANN adapter (Feature 5.3)
-- Benchmark and profiling suite (Feature 9.1)
-- Resource and image safety hardening (Feature 9.2)
-- Logging and error reporting (Feature 9.3)
+Implemented features:
+- SQLite feature store (Feature 5.1) — `src/feature_store.py`
+- Logging and error reporting (Feature 9.3) — `src/__init__.py`, `src/main.py`
+- Incremental rebuild and cache invalidation (Feature 5.2) — file signature-based skip logic, deleted file removal
+- Resource and image safety hardening (Feature 9.2) — symlink policy, max_pixels limits, permission error handling
+- Benchmark and profiling suite (Feature 9.1) — scan/build/pHash/SIFT benchmarks with memory tracking
+- Qdrant as alternative vector backend (Feature 5.3) — `VectorIndex` ABC, `BruteForceIndex`, optional `QdrantIndex`
 
 ### Release 3 — Scale and semantic search: **NOT STARTED**
 
@@ -108,18 +121,29 @@ The following items from the original feedback have been addressed:
 | **Result Presentation** — No top-N limit on similar images | `search_similarity()` and `find_duplicate_groups()` both support `top_n` parameter (default 10) |
 | **Database** — No structured errors | `build_feature_database()` returns `DatabaseBuildResult` with counts and error details; core functions return `None` instead of printing |
 
+## 🔧 Improvements Implemented (Release 2)
+
+| Feature | Resolution |
+|---|---|
+| **Persistent Storage** | `FeatureStore` in `src/feature_store.py` provides SQLite-backed persistence for `ImageRecord` objects with WAL mode, schema version tracking, and upsert semantics |
+| **Structured Logging** | `image_tool` logger with console output by default; optional file logging via `--log-file <path>` CLI flag in `main.py` |
+| **Incremental Indexing** | `build_feature_database()` compares file signatures (size+mtime) to skip unchanged files; removes deleted records; supports `full_rebuild=True` |
+| **Resource Safety** | `discover_image_files()` ignores symlinks by default (`follow_symlinks=True` to opt in); `load_image()` enforces `max_pixels`; permission errors handled gracefully |
+| **Vector Index Abstraction** | `VectorIndex` ABC in `src/vector_index.py`; `BruteForceIndex` for small datasets; optional `QdrantIndex` in `src/qdrant_index.py` with graceful fallback |
+| **Benchmark Suite** | `src/benchmark.py` measures scan rate, build time, pHash/SIFT latency, and peak memory; runnable as CLI or pytest tests |
+
 ## 📈 Future Improvements for Scalable Production
 
 ### 1. Performance & Optimization (The Bottleneck)
-*   **Approximate Nearest Neighbor (ANN) Search:** The current search is $O(N)$ (linear search). For a database of millions of images, this will become too slow. **Solution:** Integrate a dedicated library like **FAISS** (Facebook AI Similarity Search) or **Annoy** to index SIFT descriptors in a way that allows for near-instantaneous nearest neighbor lookups. (Planned: Release 3, Feature 5.3)
-*   **GPU Acceleration:** SIFT and Euclidean distance calculations are highly parallelizable. Utilize **CUDA/GPU acceleration** (via OpenCV's DNN module) for significantly faster feature extraction and comparison.
+*   **Approximate Nearest Neighbor (ANN) Search:** An optional ANN layer is now available via `QdrantIndex` (`src/qdrant_index.py`). It provides cosine-similarity candidate retrieval with graceful fallback to brute-force search. For larger datasets, consider connecting to a remote Qdrant server. (Implemented: Release 2, Feature 5.3)
+*   **GPU Acceleration:** SIFT and Euclidean distance calculations are highly parallelizable. Utilize **CUDA/GPU acceleration** (via OpenCV's DNN module) for significantly faster feature extraction and comparison. (Planned: Release 3)
 
 ### 2. Data Verification & Quality (Accuracy)
 *   **Spatial Verification (RANSAC):** Already available as an optional feature (`require_ransac=True`). Instead of just relying on descriptor distances, RANSAC estimates a geometric transformation (homography) between matched keypoints to verify if the match is actually a real spatial relationship. (Implemented: Release 1, Feature 4.3)
 *   **Semantic Embeddings (Deep Learning):** SIFT is excellent for feature matching but is primarily for *local* visual similarity. For *semantic* similarity (e.g., "find images that look like a sunset"), SIFT is insufficient. **Solution:** Use a pre-trained deep learning model (e.g., a Vision Transformer or CLIP) to generate high-dimensional **embeddings** (vectors) for each image. Comparing these embeddings (e.g., using Cosine Similarity) is the state-of-the-art for semantic similarity search. (Planned: Release 3, Feature 6.1)
 
 ### 3. Production Architecture
-*   **Persistent Storage:** Replace the simple in-memory dictionary with **SQLite** for local persistence, then optionally migrate to a **Vector Database** (like **Milvus** or **Pinecone**) for massive-scale querying. (Planned: Release 2, Feature 5.1)
+*   **Persistent Storage:** `FeatureStore` provides SQLite persistence for `ImageRecord` objects. Incremental rebuild and cache invalidation are implemented (Release 2, Feature 5.2). An optional Qdrant vector backend is available for ANN candidate retrieval (Release 2, Feature 5.3).
 *   **API Layer:** Wrap the core logic (`ImageFeatureDatabase`) in a **REST API** (using **FastAPI**) to allow other applications (web apps, mobile apps) to query the search functionality without running the heavy processing logic directly. (Planned: Release 4, Feature 8.1)
 
 ### 4. User Experience (UX)
@@ -128,23 +152,23 @@ The following items from the original feedback have been addressed:
 
 ### 5. Feedback and Comment After Test
 
-The following issues from the original feedback have been resolved in Release 1:
+The following items have been resolved:
 
 *   **Speed:** pHash now applies bounded dimension processing (`max_dimension=512` default), preventing performance degradation on large images.
 *   **Location:** Recursive search is now the default behavior in `discover_image_files()`.
 *   **Image Format Supported:** Format support is now content-based using Pillow's registered extensions, with configurable overrides.
 *   **Database:** Complete paths replace basenames as identifiers. `ImageRecord` stores metadata (dimensions, size, format, timestamps), pHash, and SIFT features. An `embedding` field is reserved for future semantic search.
 *   **Result Presentation:** Duplicates are now grouped using connected components (transitive matches are combined). Top-N limiting is available for both duplicate groups and similarity search results.
+*   **Persistent Storage:** `FeatureStore` provides SQLite-backed persistence with WAL mode and schema version tracking.
+*   **Logging:** Structured `image_tool` logger with console output; optional file logging via `--log-file`.
 
 The following items remain for future releases:
 
-*   **Persistent Storage & Incremental Indexing:** In-memory database loses data on restart. SQLite persistence with incremental rebuild is planned (Release 2).
-*   **Benchmarks:** No performance baseline exists yet. Benchmark suite is planned (Release 2).
-*   **Logging:** Core modules still rely on returning `None` for errors but do not yet use structured logging. Logging is planned (Release 2).
-*   **CLI:** The entry point is still a hardcoded script. Typer CLI is planned (Release 4).
-*   **Semantic Search:** SIFT-only matching is visual/local. CLIP-based semantic embeddings are planned (Release 3).
-*   **ANN Search:** Brute-force search does not scale to millions of images. FAISS integration is planned (Release 3).
-*   **API:** No HTTP interface exists. FastAPI service is planned (Release 4).
+*   **CLI:** The entry point is still a hardcoded script. Typer CLI is planned (Release 4, Feature 7.1).
+*   **Semantic Search:** SIFT-only matching is visual/local. CLIP-based semantic embeddings are planned (Release 3, Feature 6.1).
+*   **Hybrid SIFT/Semantic Search:** Combining local and semantic similarity scores (Release 3, Feature 6.2).
+*   **API:** No HTTP interface exists. FastAPI service is planned (Release 4, Feature 8.1).
+*   **Visual Reports:** HTML/Streamlit interface for side-by-side comparison (Release 4, Feature 7.2).
 
 ---
-**Conclusion:** You now have a powerful, fully functional foundation for a state-of-the-art image similarity search engine. Release 1 is complete, addressing all high-value improvements from the original feedback. The path forward lies in Release 2 (persistent storage, incremental indexing, benchmarking), Release 3 (ANN indexing, semantic embeddings), and Release 4 (CLI, visual reports, API).
+**Conclusion:** Release 1 and Release 2 are both complete, addressing all planned features for the production data layer. Release 3 (semantic embeddings, hybrid search) and Release 4 (CLI, visual reports, API) follow.

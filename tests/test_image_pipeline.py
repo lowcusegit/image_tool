@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import io
+import logging
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 import imagehash
@@ -57,6 +59,26 @@ class ImageLoaderTests(unittest.TestCase):
         self.assertIsNotNone(image)
         assert image is not None
         self.assertEqual(image.mode, "RGB")
+
+    def test_load_image_respects_max_pixels_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            large_image = make_image((2000, 2000))
+            image_path = save_image(Path(temp_dir) / "large.png", large_image)
+
+            result = load_image(image_path, max_pixels=1_000_000)
+
+        self.assertIsNone(result)
+
+    def test_load_image_accepts_image_within_max_pixels_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            image = make_image((100, 100))
+            image_path = save_image(Path(temp_dir) / "small.png", image)
+
+            result = load_image(image_path, max_pixels=1_000_000)
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertEqual(result.size, (100, 100))
 
     def test_load_image_converts_grayscale_image_to_rgb(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -160,6 +182,36 @@ class ImageDiscoveryTests(unittest.TestCase):
 
         self.assertEqual(paths, [(root / "included.png").resolve()])
 
+    def test_discover_image_files_ignores_symlinks_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            real_image = root / "real.png"
+            save_image(real_image)
+            symlink = root / "link.png"
+            try:
+                symlink.symlink_to(real_image, target_is_directory=False)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not supported on this platform")
+
+            paths = discover_image_files(root)
+
+        self.assertNotIn(symlink.resolve(), paths)
+
+    def test_discover_image_files_follows_symlinks_when_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            real_image = root / "real.png"
+            save_image(real_image)
+            symlink = root / "link.png"
+            try:
+                symlink.symlink_to(real_image, target_is_directory=False)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlinks not supported on this platform")
+
+            paths = discover_image_files(root, follow_symlinks=True)
+
+        self.assertIn(real_image.resolve(), paths)
+
     def test_calculate_phash_handles_large_image_with_bounded_processing(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             image_path = save_image(Path(temp_dir) / "large.png", make_image((1200, 1200)))
@@ -242,6 +294,27 @@ class ImageRecordTests(unittest.TestCase):
 
 
 class DatabaseBuildTests(unittest.TestCase):
+    def test_build_feature_database_handles_permission_errors_gracefully(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            image_path = save_image(root / "sample.png")
+            database = ImageFeatureDatabase()
+
+            def raise_permission(*args, **kwargs):
+                raise PermissionError("Read-only file system")
+
+            with patch("pathlib.Path.stat", side_effect=raise_permission):
+                result = build_feature_database(
+                    database, root, extract_sift=False, full_rebuild=True,
+                )
+
+        self.assertEqual(result.discovered, 1)
+        self.assertEqual(result.processed, 0)
+        self.assertEqual(result.failed, 1)
+        self.assertEqual(len(database), 0)
+
     def test_build_feature_database_processes_nested_images_and_skips_corrupt_files(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -278,6 +351,129 @@ class DatabaseBuildTests(unittest.TestCase):
             {record.metadata.filename for record in database.records()},
             {"same.png"},
         )
+
+    def test_incremental_rebuild_skips_unchanged_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            path_a = save_image(root / "a.png")
+            path_b = save_image(root / "b.png")
+            database = ImageFeatureDatabase()
+
+            result1 = build_feature_database(
+                database, root, extract_sift=False, full_rebuild=True,
+            )
+            self.assertEqual(result1.processed, 2)
+            self.assertEqual(result1.skipped, 0)
+
+            import time
+            time.sleep(0.05)
+            save_image(path_a, make_image(color=(50, 50, 200)))
+
+            result2 = build_feature_database(
+                database, root, extract_sift=False, full_rebuild=False,
+            )
+
+        self.assertEqual(result2.discovered, 2)
+        self.assertEqual(result2.processed, 1)
+        self.assertEqual(result2.skipped, 1)
+        self.assertEqual(result2.failed, 0)
+        self.assertEqual(len(database), 2)
+
+    def test_incremental_rebuild_reprocesses_changed_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            path_a = save_image(root / "a.png", make_image((64, 64), color=(220, 40, 40)))
+            path_b = save_image(root / "b.png")
+            database = ImageFeatureDatabase()
+
+            build_feature_database(database, root, extract_sift=False, full_rebuild=True)
+            phash_a_before = database.get_by_path(path_a).phash
+
+            import time
+            time.sleep(0.1)
+            save_image(
+                path_a,
+                make_image((128, 128), color=(200, 50, 50)),
+                image_format="PNG",
+            )
+
+            build_feature_database(database, root, extract_sift=False, full_rebuild=False)
+            phash_a_after = database.get_by_path(path_a).phash
+
+        self.assertNotEqual(phash_a_before, phash_a_after)
+
+    def test_incremental_rebuild_removes_deleted_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            path_a = save_image(root / "a.png")
+            path_b = save_image(root / "b.png")
+            database = ImageFeatureDatabase()
+
+            build_feature_database(database, root, extract_sift=False, full_rebuild=True)
+            self.assertEqual(len(database), 2)
+
+            path_a.unlink()
+
+            result = build_feature_database(
+                database, root, extract_sift=False, full_rebuild=False,
+            )
+
+        self.assertEqual(result.discovered, 1)
+        self.assertEqual(result.processed, 0)
+        self.assertEqual(result.skipped, 1)
+        self.assertEqual(result.failed, 0)
+        self.assertEqual(len(database), 1)
+
+    def test_full_rebuild_processes_all_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            path_a = save_image(root / "a.png")
+            path_b = save_image(root / "b.png")
+            database = ImageFeatureDatabase()
+
+            build_feature_database(database, root, extract_sift=False, full_rebuild=True)
+
+            import time
+            time.sleep(0.05)
+            save_image(path_a, make_image(color=(100, 100, 100)))
+
+            result = build_feature_database(
+                database, root, extract_sift=False, full_rebuild=True,
+            )
+
+        self.assertEqual(result.discovered, 2)
+        self.assertEqual(result.processed, 2)
+        self.assertEqual(result.skipped, 0)
+
+    def test_file_signature_changes_detected_on_modification(self) -> None:
+        import os
+        from feature_store import FeatureStore
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            path = save_image(root / "sample.png")
+            db_path = root / "test.db"
+            store = FeatureStore(db_path=db_path)
+
+            store.add_record(
+                ImageRecord(metadata=ImageMetadata.from_path(path, root))
+            )
+            sig_before = store.file_signatures()
+            self.assertIn(str(path.resolve()), sig_before)
+
+            import time
+            time.sleep(0.1)
+            save_image(path, make_image((128, 128), color=(255, 0, 0)))
+
+            stat_after = path.stat()
+            sig_current = (stat_after.st_size, stat_after.st_mtime)
+            self.assertNotEqual(
+                sig_before[str(path.resolve())],
+                sig_current,
+            )
+
+            store.close()
+            db_path.unlink(missing_ok=True)
 
 
 class DuplicateFinderTests(unittest.TestCase):
@@ -442,6 +638,56 @@ class SimilaritySearchTests(unittest.TestCase):
                 results = database.search_similarity(query_path, minimum_matches=5)
 
         self.assertEqual(results, [])
+
+
+class LoggingTests(unittest.TestCase):
+    def test_core_modules_do_not_print_during_normal_use(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            image_path = save_image(root / "sample.png", make_image())
+
+            captured = io.StringIO()
+            with patch("sys.stdout", captured):
+                result = build_feature_database(ImageFeatureDatabase(), root, extract_sift=False)
+
+            self.assertEqual(captured.getvalue().strip(), "")
+            self.assertEqual(result.processed, 1)
+
+    def test_logger_is_available_and_has_expected_name(self) -> None:
+        from main import logger
+
+        self.assertEqual(logger.name, "image_tool")
+        self.assertIsInstance(logger, logging.Logger)
+
+    def test_configure_logging_creates_log_file(self) -> None:
+        from __init__ import configure_logging
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "app.log"
+            configure_logging(log_file=log_path)
+
+            test_logger = logging.getLogger("image_tool")
+            test_logger.info("test message")
+
+            self.assertTrue(log_path.exists())
+            content = log_path.read_text(encoding="utf-8")
+            self.assertIn("test message", content)
+
+            for handler in test_logger.handlers:
+                handler.close()
+            test_logger.handlers.clear()
+
+    def test_configure_logging_none_skips_file_handler(self) -> None:
+        from __init__ import configure_logging
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "app.log"
+            configure_logging(log_file=None)
+
+            test_logger = logging.getLogger("image_tool")
+            test_logger.info("no file")
+
+            self.assertFalse(log_path.exists())
 
 
 if __name__ == "__main__":

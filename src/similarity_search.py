@@ -11,6 +11,7 @@ import numpy as np
 from image_models import ImageFeatureDatabase as RecordDatabase
 from image_models import ImageMetadata, ImageRecord
 from sift_extractor import extract_sift_features
+from vector_index import VectorIndex
 
 
 RATIO_THRESHOLD = 0.8
@@ -34,6 +35,7 @@ class ImageFeatureDatabase(RecordDatabase):
         require_ransac: bool = False,
         ransac_threshold: float = 3.0,
         minimum_inliers: int = 4,
+        vector_index: VectorIndex | None = None,
     ):
         super().__init__()
         self.ratio_threshold = ratio_threshold
@@ -41,6 +43,7 @@ class ImageFeatureDatabase(RecordDatabase):
         self.require_ransac = require_ransac
         self.ransac_threshold = ransac_threshold
         self.minimum_inliers = minimum_inliers
+        self.vector_index = vector_index
 
     def add_image_to_database(
         self,
@@ -148,9 +151,11 @@ class ImageFeatureDatabase(RecordDatabase):
         use_ransac = self.require_ransac if require_ransac is None else require_ransac
         results: list[dict[str, object]] = []
 
-        for record in self.records():
-            if record.path == query_path:
-                continue
+        candidate_records = self._candidate_records(query_array, query_path)
+        if not candidate_records:
+            return []
+
+        for record in candidate_records:
             candidate_array = _descriptor_array(record.descriptors)
             if candidate_array is None or candidate_array.shape[0] == 0:
                 continue
@@ -196,8 +201,8 @@ class ImageFeatureDatabase(RecordDatabase):
         if use_ransac:
             results.sort(
                 key=lambda result: (
-                    float(-result["ransac_inliers"]), #the more inliers, the better
-                    float(result["composite_score"]), #lower composite score is better
+                    float(-result["ransac_inliers"]),
+                    float(result["composite_score"]),
                     str(result["path"]).casefold(),
                 )
             )
@@ -209,6 +214,28 @@ class ImageFeatureDatabase(RecordDatabase):
                 )
             )
         return results if top_n is None else results[:top_n]
+
+    def _candidate_records(
+        self,
+        query_array: np.ndarray,
+        query_path: Path,
+        *,
+        top_k: int | None = None,
+    ) -> list[ImageRecord]:
+        if self.vector_index is not None and self.vector_index.count() > 0:
+            k = top_k if top_k is not None else 50
+            hits = self.vector_index.search(query_array, top_k=k)
+            candidates: list[ImageRecord] = []
+            for record_id, _ in hits:
+                record = self.get_by_path(record_id)
+                if record is not None and record.path != query_path:
+                    candidates.append(record)
+            return candidates
+        return [
+            record
+            for record in self.records()
+            if record.path != query_path
+        ]
 
 
 def _descriptor_array(descriptors: np.ndarray | None) -> np.ndarray | None:

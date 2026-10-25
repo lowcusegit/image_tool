@@ -42,6 +42,7 @@ def discover_image_files(
     folder_path: str | os.PathLike[str],
     recursive: bool = True,
     supported_formats: Collection[str] | None = None,
+    follow_symlinks: bool = False,
 ) -> list[Path]:
     """Return readable image files below *folder_path*.
 
@@ -55,6 +56,7 @@ def discover_image_files(
         folder_path: Directory to scan.
         recursive: Whether subdirectories should be searched.
         supported_formats: Optional extensions such as ``{'.png', '.bmp'}``.
+        follow_symlinks: Whether to follow symbolic links. Defaults to ``False``.
 
     Returns:
         Sorted absolute paths to readable image files.
@@ -70,6 +72,8 @@ def discover_image_files(
     discovered: list[Path] = []
     for candidate in iterator:
         try:
+            if not follow_symlinks and candidate.is_symlink():
+                continue
             if not candidate.is_file():
                 continue
             if candidate.suffix.lower() not in candidate_extensions:

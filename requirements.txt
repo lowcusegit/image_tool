@@ -2,3 +2,9 @@ opencv-python
 numpy
 Pillow
 imagehash
+
+[dev]
+pytest
+
+[optional]
+qdrant-client

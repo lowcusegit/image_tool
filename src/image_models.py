@@ -163,6 +163,12 @@ class ImageFeatureDatabase:
     def __len__(self) -> int:
         return len(self.database)
 
+    def file_signatures(self) -> dict[str, tuple[int, float]]:
+        return {
+            str(record.path): (record.metadata.size_bytes, record.metadata.modified_at)
+            for record in self.records()
+        }
+
     def add_image_to_database(
         self,
         image_path: str | Path,
