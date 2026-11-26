@@ -2,7 +2,7 @@
 
 ## Overview
 
-`image_tool` is a Python image comparison and deduplication system. It extracts perceptual hashes (pHash) and SIFT keypoints/descriptors from images, stores them in an in-memory or SQLite-backed database, detects duplicate groups via Hamming-distance clustering, and performs feature-vector similarity search with optional RANSAC spatial verification. An optional Qdrant vector index can accelerate large-scale similarity queries.
+`image_tool` is a Python image comparison and deduplication system. It extracts perceptual hashes (pHash) and SIFT keypoints/descriptors from images, stores them in an in-memory or SQLite-backed database, detects duplicate groups via Hamming-distance clustering, and performs feature-vector similarity search with optional RANSAC spatial verification and semantic embedding scoring. An optional Qdrant vector index can accelerate large-scale similarity queries.
 
 ---
 
@@ -27,11 +27,15 @@ configure_logging()
 configure_logging(log_file="output/debug.log")
 ```
 
+> **Import note:** `from __init__ import configure_logging` works when running from the `src/` directory (as `python main.py` does). When importing from outside the package, use `from image_tool.__init__ import configure_logging` or simply call `configure_logging` after importing the package.
+
 ---
 
 ## Module: `image_models.py`
 
 **Purpose:** Core data structures for image metadata, feature records, and the in-memory database.
+
+> **Note on `ImageFeatureDatabase` naming:** This module defines a lightweight in-memory store (`dict[str, ImageRecord]`). The class in `similarity_search.py` **extends** this one, adding SIFT/semantic search methods under the same name. Both share the same interface (`add_record`, `get_by_path`, `remove_by_path`, `records`, `file_signatures`, `__len__`), so they are interchangeable for storage purposes. Additionally, `feature_store.FeatureStore` provides the same interface backed by SQLite — any of the three can be used as the storage layer.
 
 ### `ImageMetadata` (frozen dataclass)
 
@@ -60,7 +64,7 @@ configure_logging(log_file="output/debug.log")
 | `phash` | `str \| None` | Perceptual hash as a hex string. |
 | `keypoints` | `list[cv2.KeyPoint] \| None` | SIFT keypoints. |
 | `descriptors` | `np.ndarray \| None` | SIFT descriptor matrix (`float32`, shape `(N, 128)`). |
-| `embedding` | `np.ndarray \| None` | Optional embedding vector. |
+| `embedding` | `np.ndarray \| None` | Optional embedding vector from an `ImageEmbeddingBackend`. |
 | `status` | `str` | Record status, defaults to `"ready"`. |
 | `error` | `str \| None` | Error message if processing failed. |
 
@@ -208,6 +212,78 @@ print(f"Found {len(kp)} keypoints, descriptor shape: {desc.shape}")
 
 ---
 
+## Module: `embedding_backend.py`
+
+**Purpose:** Abstract interface and implementations for image embedding backends.
+
+### `EmbeddingResult` (frozen dataclass)
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `embedding` | `np.ndarray` | Normalised embedding vector. |
+| `dimension` | `int` | Dimensionality of the vector. |
+| `normalized` | `bool` | Whether the vector is L2-normalised (always `True`). |
+
+### `ImageEmbeddingBackend` (abstract base class)
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `encode` | `(image: PIL.Image) -> EmbeddingResult` | Encode a PIL image into a normalised embedding vector. |
+| `dimension` | `() -> int` | Return the dimensionality of the embedding vectors. |
+
+### `MockEmbeddingBackend` (concrete implementation)
+
+Deterministic mock for testing. Generates vectors by computing per-channel grid means and normalising. Similar images produce similar embeddings; different images produce different embeddings.
+
+| Constructor parameter | Default | Description |
+|-----------------------|---------|-------------|
+| `dimension` | `16` | Dimensionality of the embedding vectors. |
+
+**Usage:**
+
+```python
+from embedding_backend import MockEmbeddingBackend
+from PIL import Image
+
+backend = MockEmbeddingBackend(dimension=32)
+img = Image.open("photo.jpg")
+result = backend.encode(img)
+print(result.embedding.shape)  # (32,)
+```
+
+### `OpenAICompatibleEmbeddingBackend` (concrete implementation)
+
+Connects to any OpenAI-compatible endpoint — llama.cpp, Ollama, OpenAI, or any other service that implements the OpenAI embeddings API. Requires the optional `openai` package.
+
+| Constructor parameter | Default | Description |
+|-----------------------|---------|-------------|
+| `base_url` | — | Base URL of the API (e.g. `http://localhost:8080/v1`). |
+| `model` | `"default"` | Model name to use. |
+| `api_key` | `"no-key-required"` | API key; many local servers accept any value. |
+| `dimension` | `1024` | Expected vector dimensionality. |
+
+**Usage:**
+
+```python
+from embedding_backend import OpenAICompatibleEmbeddingBackend
+
+# llama.cpp server running on localhost
+backend = OpenAICompatibleEmbeddingBackend(
+    base_url="http://localhost:8080/v1",
+    model="clip-vit-base-patch32",
+    dimension=512,
+)
+result = backend.encode(image)
+
+# Ollama
+backend = OpenAICompatibleEmbeddingBackend(
+    base_url="http://localhost:11434/v1",
+    model="clip-vit-base-patch32",
+)
+```
+
+---
+
 ## Module: `vector_index.py`
 
 **Purpose:** Abstract vector similarity index and brute-force fallback.
@@ -323,7 +399,7 @@ for g in groups:
 
 ## Module: `similarity_search.py`
 
-**Purpose:** Feature-vector similarity search with LBR (Lowe's ratio) matching and optional RANSAC verification.
+**Purpose:** Feature-vector similarity search with LBR (Lowe's ratio) matching, optional RANSAC verification, and semantic embedding support.
 
 ### Module-level constants
 
@@ -331,6 +407,7 @@ for g in groups:
 |------|-------|-------------|
 | `RATIO_THRESHOLD` | `0.8` | Lowe's ratio threshold for good matches. |
 | `MIN_MATCHES_FOR_SIMILARITY` | `5` | Minimum number of good matches required. |
+| `SEARCH_MODE` | `Literal["sift", "semantic", "hybrid"]` | Type alias for search modes. |
 
 ### `SpatialVerificationResult` (frozen dataclass)
 
@@ -351,6 +428,8 @@ for g in groups:
 | `ransac_threshold` | `3.0` | RANSAC reprojection error threshold in pixels. |
 | `minimum_inliers` | `4` | Minimum inliers for RANSAC to pass. |
 | `vector_index` | `None` | Optional `VectorIndex` for ANN pre-filtering. |
+| `embedding_backend` | `None` | Optional `ImageEmbeddingBackend` for semantic search. |
+| `hybrid_weight` | `0.5` | Weight for semantic score in hybrid mode (0 = SIFT-only, 1 = semantic-only). |
 
 **Methods:**
 
@@ -360,26 +439,50 @@ for g in groups:
 - `verify_spatial_matches(query_keypoints, candidate_keypoints, matches, *, ransac_threshold=None, minimum_inliers=None) -> SpatialVerificationResult`
   Estimates a homography with `cv2.findHomography(..., cv2.RANSAC, ...)` and counts inliers.
 
-- `search_similarity(query_image_path, *, top_n=10, minimum_matches=None, ratio_threshold=None, require_ransac=None) -> list[dict[str, object]]`
+- `search_similarity(query_image_path, *, top_n=10, minimum_matches=None, ratio_threshold=None, require_ransac=None, mode="sift") -> list[dict[str, object]]`
   1. Extracts SIFT features from the query image.
-  2. Retrieves candidate records (via vector index if available, otherwise scans all).
-  3. For each candidate: finds best matches, checks minimum-match count, optionally verifies with RANSAC.
-  4. Computes `match_ratio = good_matches / query_descriptor_count`, `distance_avg = mean(match distances)`, `composite_score = distance_avg / match_ratio`.
-  5. Sorts results: by `-ransac_inliers, composite_score, path` when RANSAC is active; otherwise by `composite_score, path`.
-  6. Returns at most `top_n` results.
+  2. If `mode` is `"semantic"` or `"hybrid"`, encodes the query image via the embedding backend.
+  3. Retrieves candidate records (via vector index if available, otherwise scans all).
+  4. For each candidate: finds best matches, checks minimum-match count, optionally verifies with RANSAC.
+  5. Computes scores:
+     - **SIFT mode:** `composite_score = distance_avg / match_ratio`
+     - **Semantic mode:** `composite_score = 1 - cosine_similarity(query_embedding, candidate_embedding)`
+     - **Hybrid mode:** `composite_score = (1 - hybrid_weight) * sift_score + hybrid_weight * semantic_score`
+  6. Sorts results: by `semantic_score` (semantic mode), or `-ransac_inliers, composite_score, path` (RANSAC active), or `composite_score, path` (otherwise).
+  7. Returns at most `top_n` results.
 
-Each result dict contains: `path`, `relative_path`, `filename`, `good_matches_count`, `ratio`, `distance_avg`, `composite_score`, `ransac_verified`, `ransac_inliers`, `ransac_ratio`.
+Each result dict contains: `path`, `relative_path`, `filename`, `sift_score`, `semantic_score`, `composite_score`, `good_matches_count`, `ratio`, `distance_avg`, `ransac_verified`, `ransac_inliers`, `ransac_ratio`.
 
 **Usage:**
 
 ```python
 from similarity_search import ImageFeatureDatabase
+from embedding_backend import OpenAICompatibleEmbeddingBackend
 
+# SIFT-only search (default, backward-compatible)
 db = ImageFeatureDatabase(require_ransac=True)
-# ... populate db with records ...
 results = db.search_similarity("query.jpg", top_n=10)
+
+# Semantic search with a local llama.cpp server
+backend = OpenAICompatibleEmbeddingBackend(
+    base_url="http://localhost:8080/v1",
+    model="clip-vit-base-patch32",
+    dimension=512,
+)
+db_semantic = ImageFeatureDatabase(embedding_backend=backend)
+results = db_semantic.search_similarity("query.jpg", mode="semantic", top_n=10)
+
+# Hybrid search blending SIFT and semantic scores
+db_hybrid = ImageFeatureDatabase(
+    embedding_backend=backend,
+    hybrid_weight=0.3,  # 70% SIFT, 30% semantic
+)
+results = db_hybrid.search_similarity("query.jpg", mode="hybrid", top_n=10)
 for r in results:
-    print(f"{r['path']}  score={r['composite_score']:.2f}  inliers={r['ransac_inliers']}")
+    print(f"{r['path']}  "
+          f"sift={r['sift_score']:.2f}  "
+          f"semantic={r['semantic_score']:.2f}  "
+          f"composite={r['composite_score']:.2f}")
 ```
 
 ---
@@ -391,6 +494,10 @@ for r in results:
 ### `build_feature_database(db, folder_path, *, recursive=True, extract_phash=True, extract_sift=True, max_workers=1, incremental=True, full_rebuild=False) -> DatabaseBuildResult`
 
 Builds or updates the feature database from images in a folder.
+
+> **Note:** The `max_workers` parameter is currently a no-op (reserved for future parallel extraction). The `db` parameter accepts any object with the `ImageFeatureDatabase` interface — this includes `image_models.ImageFeatureDatabase`, `similarity_search.ImageFeatureDatabase`, and `feature_store.FeatureStore`.
+>
+> **Note:** This function only extracts pHash and SIFT features. It does **not** compute semantic embeddings. For semantic or hybrid search modes, you must populate `record.embedding` manually after building the database (see Mode 9 below).
 
 **Incremental mode** (`incremental=True`, `full_rebuild=False`):
 - Compares each file's `(size_bytes, modified_at)` against stored signatures.
@@ -446,6 +553,8 @@ results = run_similarity_search(db, query_image_path="./my_images/photo.jpg")
 ## Module: `feature_store.py`
 
 **Purpose:** SQLite-backed persistent storage for `ImageRecord` objects.
+
+> **Interchangeability:** `FeatureStore` implements the same interface as `image_models.ImageFeatureDatabase` (`add_record`, `get_by_path`, `remove_by_path`, `records`, `file_signatures`, `__len__`). Functions like `build_feature_database` accept any object with this interface — you can swap in-memory and SQLite stores transparently.
 
 ### `FeatureStore`
 
@@ -537,6 +646,8 @@ print_summary([
 
 ## Running the Project — Different Modes
 
+> **Note on `TARGET_FOLDER`:** The default entry point (`python main.py`) hardcodes the target folder to `../test_image`. To search a different folder, use the programmatic library modes below or set `TARGET_FOLDER` before importing.
+
 ### Mode 1: Default full pipeline (entry point)
 
 ```bash
@@ -558,6 +669,7 @@ python main.py --log-file output/debug.log
 from main import build_feature_database, run_duplicate_check, run_similarity_search
 from similarity_search import ImageFeatureDatabase
 from qdrant_index import create_qdrant_index
+from embedding_backend import OpenAICompatibleEmbeddingBackend
 
 # With Qdrant (optional, requires qdrant-client + running server)
 vector_idx = create_qdrant_index("sift_vectors", url="http://localhost:6333")
@@ -574,7 +686,46 @@ run_duplicate_check("./test_image", threshold=5, top_n=10)
 results = run_similarity_search(db, query_image_path="./test_image/photo_a.jpg", top_n=5)
 ```
 
-### Mode 4: Benchmark only
+### Mode 4: Semantic / hybrid search
+
+```python
+from similarity_search import ImageFeatureDatabase
+from embedding_backend import OpenAICompatibleEmbeddingBackend
+from image_loader import load_image
+
+# Connect to a local llama.cpp server with a CLIP model
+backend = OpenAICompatibleEmbeddingBackend(
+    base_url="http://localhost:8080/v1",
+    model="clip-vit-base-patch32",
+    dimension=512,
+)
+db = ImageFeatureDatabase(embedding_backend=backend, hybrid_weight=0.4)
+
+# Step 1: Build the database with SIFT features (as usual)
+from main import build_feature_database
+result = build_feature_database(db, "./test_image", incremental=False)
+
+# Step 2: Populate embeddings on each record (required for semantic/hybrid search)
+for record in db.records():
+    pil_img = load_image(record.path)
+    if pil_img is not None:
+        emb = backend.encode(pil_img)
+        record.embedding = emb.embedding  # type: ignore[assignment]
+
+# Step 3: Search
+# Semantic-only search
+results = db.search_similarity("query.jpg", mode="semantic", top_n=10)
+
+# Hybrid search (60% SIFT, 40% semantic)
+results = db.search_similarity("query.jpg", mode="hybrid", top_n=10)
+for r in results:
+    print(f"{r['path']}  "
+          f"sift={r['sift_score']:.2f}  "
+          f"semantic={r['semantic_score']:.2f}  "
+          f"composite={r['composite_score']:.2f}")
+```
+
+### Mode 5: Benchmark only
 
 ```bash
 python benchmark.py ./test_image
@@ -582,7 +733,7 @@ python benchmark.py ./test_image
 
 Or call individual benchmark functions from Python (see Module section above).
 
-### Mode 5: Incremental vs. full build comparison
+### Mode 6: Incremental vs. full build comparison
 
 ```python
 from benchmark import benchmark_incremental_build
@@ -594,7 +745,7 @@ print(f"Full build:   {full.duration_seconds:.3f}s")
 print(f"Incremental:  {inc.duration_seconds:.3f}s (skipped {inc.metadata.get('skipped', 0)} files)")
 ```
 
-### Mode 6: Using persistent SQLite storage
+### Mode 7: Using persistent SQLite storage
 
 ```python
 from feature_store import FeatureStore
@@ -602,13 +753,20 @@ from main import build_feature_database
 from similarity_search import ImageFeatureDatabase
 
 with FeatureStore("output/features.db") as store:
-    db = ImageFeatureDatabase()
-    # FeatureStore and ImageFeatureDatabase share the same add_record/get_by_path/remove_by_path interface
+    # FeatureStore and ImageFeatureDatabase share the same add_record/get_by_path/remove_by_path interface.
     # You can swap the underlying store transparently.
-    result = build_feature_database(db, "./test_image", incremental=False)
+    result = build_feature_database(store, "./test_image", incremental=False)
+
+# Reload later and run searches
+with FeatureStore("output/features.db") as store:
+    db = ImageFeatureDatabase()
+    # Copy records from persistent store into the search-enabled db
+    for record in store.records():
+        db.add_record(record)
+    results = db.search_similarity("./test_image/photo.jpg", top_n=5)
 ```
 
-### Mode 7: Standalone duplicate finder
+### Mode 8: Standalone duplicate finder
 
 ```python
 from duplicate_finder import find_duplicate_groups_from_folder, find_duplicates, format_duplicate_groups
@@ -620,6 +778,41 @@ print(format_duplicate_groups(groups))
 pairs = find_duplicates("./test_image", threshold=3)
 for a, b in pairs:
     print(f"{a}  ==  {b}")
+```
+
+### Mode 9: Full persistence + semantic search pipeline
+
+```python
+from feature_store import FeatureStore
+from main import build_feature_database
+from similarity_search import ImageFeatureDatabase
+from embedding_backend import OpenAICompatibleEmbeddingBackend
+from image_loader import load_image
+
+# --- Phase 1: Build with SIFT + persist to SQLite ---
+with FeatureStore("output/features.db") as store:
+    result = build_feature_database(store, "./test_image", incremental=False)
+    print(f"Built: {result.processed} processed, {result.skipped} skipped, {result.failed} failed")
+
+# --- Phase 2: Load from SQLite, add search layer, populate embeddings ---
+with FeatureStore("output/features.db") as store:
+    backend = OpenAICompatibleEmbeddingBackend(
+        base_url="http://localhost:8080/v1",
+        model="clip-vit-base-patch32",
+        dimension=512,
+    )
+    db = ImageFeatureDatabase(embedding_backend=backend, hybrid_weight=0.3)
+    for record in store.records():
+        pil_img = load_image(record.path)
+        if pil_img is not None:
+            emb = backend.encode(pil_img)
+            record.embedding = emb.embedding  # type: ignore[assignment]
+        db.add_record(record)
+
+    # Hybrid search
+    results = db.search_similarity("./test_image/photo.jpg", mode="hybrid", top_n=10)
+    for r in results:
+        print(f"{r['path']}  composite={r['composite_score']:.2f}")
 ```
 
 ---
@@ -640,7 +833,7 @@ for a, b in pairs:
 │  discover_…      │   │  ImageFeatureDatabase                │
 │  load_image()    │   │    .find_best_matches()              │
 └───────┬──────────┘   │    .verify_spatial_matches()         │
-        │              │    .search_similarity()              │
+        │              │    .search_similarity(mode=...)      │
         ▼              └───────────────┬──────────────────────┘
 ┌──────────────────┐                   │
 │  image_hasher.py │                   ▼
@@ -658,18 +851,28 @@ for a, b in pairs:
 ┌─────────────────────────────────────────────────┐
 │           image_models.py                        │
 │  ImageMetadata  ImageRecord  ImageFeatureDB      │
+│  (in-memory store, base class)                   │
 └─────────────────────────────────────────────────┘
-              ▲                ▲
-              │                │
-┌─────────────┴────────┐  ┌───┴──────────────────┐
-│   duplicate_finder.py │  │   qdrant_index.py    │
-│  find_duplicate_…    │  │  QdrantIndex         │
-└──────────────────────┘  └──────────────────────┘
-              ▲
-              │
+               ▲                ▲
+               │                │
+┌─────────────┴────────┐
+│   duplicate_finder.py │
+│  find_duplicate_…    │
+└──────────────────────┘
+               ▲
+               │
 ┌─────────────┴──────────────┐
 │    feature_store.py        │
-│  FeatureStore (SQLite)     │
+│    FeatureStore (SQLite)   │
+│    (same interface as      │
+│     ImageFeatureDatabase)  │
+└────────────────────────────┘
+
+┌────────────────────────────┐
+│       embedding_backend.py │
+│  ImageEmbeddingBackend     │
+│  MockEmbeddingBackend      │
+│  OpenAICompatibleBackend   │
 └────────────────────────────┘
 
 ┌────────────────────────────┐
@@ -690,9 +893,12 @@ image_hasher.py          ← PIL, imagehash
 sift_extractor.py        ← cv2, numpy
 vector_index.py          ← numpy
 qdrant_index.py          ← numpy, qdrant-client (optional)
+embedding_backend.py     ← numpy, PIL, openai (optional)
 duplicate_finder.py      ← imagehash, numpy, image_loader, image_hasher, image_models
-similarity_search.py     ← cv2, numpy, image_models, sift_extractor, vector_index
+similarity_search.py     ← cv2, numpy, image_models, sift_extractor, vector_index, embedding_backend
+                           ↳ extends image_models.ImageFeatureDatabase
 feature_store.py         ← sqlite3, json, image_models
+                           ↳ same interface as image_models.ImageFeatureDatabase
 main.py                  ← all above
 benchmark.py             ← main, image_loader, image_models
 ```

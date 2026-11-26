@@ -4,16 +4,18 @@ This project is assisted by AI but revised and tested by human, included this su
 
 ## 1. Final Project Summary: Image Management Tool
 
-This project is a modular Python application designed to analyze a local folder of images for visual duplicates (and perform semantic similarity searches, features to add in the).
+This project is a modular Python application designed to analyze a local folder of images for visual duplicates and perform similarity searches using both local feature matching (SIFT) and semantic embeddings.
 
 ### 📂 Project Structure
 The project is organized into a clean package structure, which is essential for scalability.
 
 ```
 image_tool/
-├── requirements.txt      # Core: opencv-python, numpy, Pillow, imagehash · Optional: qdrant-client · Dev: pytest
+├── requirements.txt      # Core: opencv-python, numpy, Pillow, imagehash
+│                         # Optional: qdrant-client, openai
+│                         # Dev: pytest
 ├── test_image/           # Input folder for all images to be analyzed
-├── tests/                # Automated test suite (pytest) — 61 tests
+├── tests/                # Automated test suite (pytest) — 80 tests
 ├── src/
 │   ├── __init__.py        # Makes 'src' a Python package; configures image_tool logger
 │   ├── feature_store.py   # SQLite-backed persistent store for ImageRecord objects
@@ -22,7 +24,8 @@ image_tool/
 │   ├── image_models.py    # ImageMetadata, ImageRecord, ImageFeatureDatabase, DatabaseBuildResult.
 │   ├── sift_extractor.py  # Implements SIFT (Scale-Invariant Feature Transform).
 │   ├── duplicate_finder.py # Scans folder, groups duplicate images via pHash connected components.
-│   ├── similarity_search.py # Manages SIFT matching, Lowe's Ratio Test, RANSAC verification, and composite scoring.
+│   ├── similarity_search.py # Manages SIFT matching, Lowe's Ratio Test, RANSAC verification, and hybrid scoring.
+│   ├── embedding_backend.py # ImageEmbeddingBackend ABC, MockEmbeddingBackend, OpenAICompatibleEmbeddingBackend.
 │   ├── vector_index.py    # Abstract VectorIndex interface and BruteForceIndex implementation.
 │   ├── qdrant_index.py    # Optional Qdrant-backed vector index for ANN candidate retrieval.
 │   ├── benchmark.py       # Benchmark suite for scan, build, pHash, SIFT performance measurement.
@@ -30,7 +33,7 @@ image_tool/
 ```
 
 ### ⚙️ System Flow and Logic
-1.  **Database Build:** `main.py` calls `build_feature_database`. In **incremental mode** (default), files whose size and modification time have not changed since the last build are skipped; files deleted from disk are removed from the index. For each image, `image_loader.py` opens it with EXIF handling, `sift_extractor.py` generates a 128-D SIFT descriptor, and `image_hasher.py` computes a bounded pHash. Each image is stored as an `ImageRecord` with metadata (path, relative path, size, dimensions, format, timestamps) and features (pHash, SIFT keypoints/descriptors).
+1.  **Database Build:** `main.py` calls `build_feature_database`. In **incremental mode** (default), files whose size and modification time have not changed since the last build are skipped; files deleted from disk are removed from the index. For each image, `image_loader.py` opens it with EXIF handling, `sift_extractor.py` generates a 128-D SIFT descriptor, and `image_hasher.py` computes a bounded pHash. Each image is stored as an `ImageRecord` with metadata (path, relative path, size, dimensions, format, timestamps) and features (pHash, SIFT keypoints/descriptors, optional embedding).
 2.  **Persistent Storage:** `FeatureStore` in `src/feature_store.py` backs all records with SQLite (WAL mode). `ImageFeatureDatabase` wraps it in memory for the default workflow; a `QdrantIndex` (optional, `src/qdrant_index.py`) can be passed for ANN candidate retrieval.
 3.  **Duplicate Detection (Phase 1):** `run_duplicate_check` uses `duplicate_finder.py` to calculate the **Perceptual Hash (pHash)** of every image and compares their Hamming distances against a configurable threshold. Connected components are built so that transitive duplicates (A≈B and B≈C) are presented as a single group. Results are limited to the top N groups by default.
 4.  **Similarity Search (Phase 2):** `run_similarity_search` queries the database using the SIFT descriptors from a query image. It uses `similarity_search.py` to perform the following steps:
@@ -39,6 +42,7 @@ image_tool/
     *   **Lowe's Ratio Test:** Filters out "bad" matches, ensuring high confidence in potential similarities.
     *   **RANSAC Verification (optional):** Estimates a geometric transformation (homography) between matched keypoints to verify spatial consistency.
     *   **Composite Scoring:** Calculates a final score based on **Average Distance / Match Ratio**, providing a nuanced measure of similarity (lower is better). Results are limited to the top N matches by default.
+    *   **Semantic/Hybrid Search:** When an `embedding_backend` is configured, `search_similarity()` supports `mode="semantic"` or `mode="hybrid"` to combine SIFT and embedding cosine distances.
 5.  **Benchmarks:** `src/benchmark.py` provides callable functions (`benchmark_scan`, `benchmark_build`, `benchmark_phash`, `benchmark_sift`) that measure duration and peak memory via `tracemalloc`, runnable as CLI or pytest tests.
 
 ### ✅ Accomplishments
@@ -60,7 +64,9 @@ image_tool/
 *   **Vector Index Abstraction:** `VectorIndex` ABC with `BruteForceIndex` for small datasets; optional `QdrantIndex` for ANN candidate retrieval with graceful fallback.
 *   **Benchmark Suite:** `benchmark.py` provides measurable benchmarks for scan, build, pHash, and SIFT performance with memory tracking.
 *   **Structured Logging:** `image_tool` logger with console output by default; optional file logging via `--log-file` CLI flag.
-*   **Automated Tests:** 61 pytest tests cover all core functionality using generated images — no external fixtures required.
+*   **Embedding Backend:** `ImageEmbeddingBackend` ABC with `MockEmbeddingBackend` for tests and `OpenAICompatibleEmbeddingBackend` for llama.cpp, Ollama, and OpenAI-compatible endpoints.
+*   **Hybrid Search:** `search_similarity()` supports `mode="sift"`, `"semantic"`, and `"hybrid"` with configurable `hybrid_weight`.
+*   **Automated Tests:** 80 pytest tests cover all core functionality using generated images — no external fixtures required.
 
 ---
 
@@ -92,11 +98,20 @@ Implemented features:
 - Benchmark and profiling suite (Feature 9.1) — scan/build/pHash/SIFT benchmarks with memory tracking
 - Qdrant as alternative vector backend (Feature 5.3) — `VectorIndex` ABC, `BruteForceIndex`, optional `QdrantIndex`
 
-### Release 3 — Scale and semantic search: **NOT STARTED**
+### Release 3 — Scale and semantic search: **COMPLETE** ✅
 
-Planned features:
-- Optional semantic embedding backend (Feature 6.1)
+Implemented features:
+- Embedding backend interface (Feature 6.1) — `src/embedding_backend.py`
+  - `ImageEmbeddingBackend` ABC
+  - `MockEmbeddingBackend`: deterministic per-channel grid-mean vectors for testing
+  - `OpenAICompatibleEmbeddingBackend`: connects to any OpenAI-compatible endpoint (llama.cpp, Ollama, OpenAI)
+  - Optional `openai` dependency
 - Hybrid SIFT and semantic search (Feature 6.2)
+  - `search_similarity()` accepts `mode` parameter: `"sift"`, `"semantic"`, `"hybrid"`
+  - `ImageFeatureDatabase` accepts `embedding_backend` and `hybrid_weight` (default 0.5)
+  - Hybrid score: `(1 - weight) * sift_score + weight * semantic_score`
+  - Results include both `sift_score` and `semantic_score` fields
+  - 19 new tests across `test_embedding_backend.py` and `test_hybrid_search.py`
 
 ### Release 4 — Interfaces: **NOT STARTED**
 
@@ -116,7 +131,7 @@ The following items from the original feedback have been addressed:
 | **Speed** — pHash drops as image size increases | `calculate_phash()` resizes to `max_dimension` (default 512) before hashing |
 | **Location** — Only search within a specific folder; recursive search needed | `discover_image_files()` scans subdirectories by default; `recursive=False` supported |
 | **Image Format Supported** — Limited to 4 hardcoded extensions | Uses Pillow's registered extensions by default; content verification via `Image.verify()`; configurable via `supported_formats` |
-| **Database** — Stored only basename, SIFT keypoints/descriptors | `ImageRecord` stores complete absolute path, relative path, pHash, SIFT features, metadata (size, dimensions, format, timestamps), and reserved `embedding` field |
+| **Database** — Stored only basename, SIFT keypoints/descriptors | `ImageRecord` stores complete absolute path, relative path, pHash, SIFT features, metadata (size, dimensions, format, timestamps), and `embedding` field |
 | **Result Presentation** — Duplicate pairs instead of groups | `find_duplicate_groups()` uses union-find connected components; transitive duplicates are grouped together |
 | **Result Presentation** — No top-N limit on similar images | `search_similarity()` and `find_duplicate_groups()` both support `top_n` parameter (default 10) |
 | **Database** — No structured errors | `build_feature_database()` returns `DatabaseBuildResult` with counts and error details; core functions return `None` instead of printing |
@@ -132,22 +147,29 @@ The following items from the original feedback have been addressed:
 | **Vector Index Abstraction** | `VectorIndex` ABC in `src/vector_index.py`; `BruteForceIndex` for small datasets; optional `QdrantIndex` in `src/qdrant_index.py` with graceful fallback |
 | **Benchmark Suite** | `src/benchmark.py` measures scan rate, build time, pHash/SIFT latency, and peak memory; runnable as CLI or pytest tests |
 
+## 🔧 Improvements Implemented (Release 3)
+
+| Feature | Resolution |
+|---|---|
+| **Embedding Backend Interface** | `ImageEmbeddingBackend` ABC in `src/embedding_backend.py`; `MockEmbeddingBackend` for deterministic testing; `OpenAICompatibleEmbeddingBackend` for llama.cpp, Ollama, OpenAI-compatible endpoints via optional `openai` package |
+| **Hybrid Search** | `search_similarity()` supports `mode="sift"`, `"semantic"`, `"hybrid"`; `hybrid_weight` controls the blend between SIFT and cosine-embedding scores; results include both component scores |
+
 ## 📈 Future Improvements for Scalable Production
 
 ### 1. Performance & Optimization (The Bottleneck)
 *   **Approximate Nearest Neighbor (ANN) Search:** An optional ANN layer is now available via `QdrantIndex` (`src/qdrant_index.py`). It provides cosine-similarity candidate retrieval with graceful fallback to brute-force search. For larger datasets, consider connecting to a remote Qdrant server. (Implemented: Release 2, Feature 5.3)
-*   **GPU Acceleration:** SIFT and Euclidean distance calculations are highly parallelizable. Utilize **CUDA/GPU acceleration** (via OpenCV's DNN module) for significantly faster feature extraction and comparison. (Planned: Release 3)
+*   **GPU Acceleration:** SIFT and Euclidean distance calculations are highly parallelizable. Utilize **CUDA/GPU acceleration** (via OpenCV's DNN module) for significantly faster feature extraction and comparison. (Planned: Release 4)
 
 ### 2. Data Verification & Quality (Accuracy)
 *   **Spatial Verification (RANSAC):** Already available as an optional feature (`require_ransac=True`). Instead of just relying on descriptor distances, RANSAC estimates a geometric transformation (homography) between matched keypoints to verify if the match is actually a real spatial relationship. (Implemented: Release 1, Feature 4.3)
-*   **Semantic Embeddings (Deep Learning):** SIFT is excellent for feature matching but is primarily for *local* visual similarity. For *semantic* similarity (e.g., "find images that look like a sunset"), SIFT is insufficient. **Solution:** Use a pre-trained deep learning model (e.g., a Vision Transformer or CLIP) to generate high-dimensional **embeddings** (vectors) for each image. Comparing these embeddings (e.g., using Cosine Similarity) is the state-of-the-art for semantic similarity search. (Planned: Release 3, Feature 6.1)
+*   **Semantic Embeddings (Deep Learning):** Now available via `OpenAICompatibleEmbeddingBackend` (`src/embedding_backend.py`). Connect to any OpenAI-compatible endpoint — llama.cpp server with a vision model, Ollama with a CLIP/ViT model, or the OpenAI API. SIFT provides local visual similarity; embeddings provide semantic similarity. (Implemented: Release 3, Feature 6.1)
 
 ### 3. Production Architecture
 *   **Persistent Storage:** `FeatureStore` provides SQLite persistence for `ImageRecord` objects. Incremental rebuild and cache invalidation are implemented (Release 2, Feature 5.2). An optional Qdrant vector backend is available for ANN candidate retrieval (Release 2, Feature 5.3).
 *   **API Layer:** Wrap the core logic (`ImageFeatureDatabase`) in a **REST API** (using **FastAPI**) to allow other applications (web apps, mobile apps) to query the search functionality without running the heavy processing logic directly. (Planned: Release 4, Feature 8.1)
 
 ### 4. User Experience (UX)
-*   **Interactive CLI:** Use a library like `Click` or `Typer` to create a professional, intuitive Command Line Interface for users to easily specify paths, thresholds, and run different modes (e.g., `python main.py --search <query_image>`). (Planned: Release 4, Feature 7.1)
+*   **Interactive CLI:** Use a library like `Click` or `Typer` to create a professional, intuitive Command Line Interface for users to easily specify paths, thresholds, search modes, and run different operations. (Planned: Release 4, Feature 7.1)
 *   **Visualization:** Implement a simple interface (using **Streamlit** or **Flask**) to allow users to visually inspect the found matches side-by-side. (Planned: Release 4, Feature 7.2)
 
 ### 5. Feedback and Comment After Test
@@ -157,18 +179,18 @@ The following items have been resolved:
 *   **Speed:** pHash now applies bounded dimension processing (`max_dimension=512` default), preventing performance degradation on large images.
 *   **Location:** Recursive search is now the default behavior in `discover_image_files()`.
 *   **Image Format Supported:** Format support is now content-based using Pillow's registered extensions, with configurable overrides.
-*   **Database:** Complete paths replace basenames as identifiers. `ImageRecord` stores metadata (dimensions, size, format, timestamps), pHash, and SIFT features. An `embedding` field is reserved for future semantic search.
+*   **Database:** Complete paths replace basenames as identifiers. `ImageRecord` stores metadata (dimensions, size, format, timestamps), pHash, SIFT features, and an optional `embedding` vector.
 *   **Result Presentation:** Duplicates are now grouped using connected components (transitive matches are combined). Top-N limiting is available for both duplicate groups and similarity search results.
 *   **Persistent Storage:** `FeatureStore` provides SQLite-backed persistence with WAL mode and schema version tracking.
 *   **Logging:** Structured `image_tool` logger with console output; optional file logging via `--log-file`.
+*   **Semantic Search:** `OpenAICompatibleEmbeddingBackend` connects to llama.cpp, Ollama, and other OpenAI-compatible endpoints; `MockEmbeddingBackend` supports offline testing.
+*   **Hybrid Scoring:** `search_similarity(mode="hybrid")` combines SIFT and semantic scores with a configurable weight.
 
 The following items remain for future releases:
 
 *   **CLI:** The entry point is still a hardcoded script. Typer CLI is planned (Release 4, Feature 7.1).
-*   **Semantic Search:** SIFT-only matching is visual/local. CLIP-based semantic embeddings are planned (Release 3, Feature 6.1).
-*   **Hybrid SIFT/Semantic Search:** Combining local and semantic similarity scores (Release 3, Feature 6.2).
 *   **API:** No HTTP interface exists. FastAPI service is planned (Release 4, Feature 8.1).
 *   **Visual Reports:** HTML/Streamlit interface for side-by-side comparison (Release 4, Feature 7.2).
 
 ---
-**Conclusion:** Release 1 and Release 2 are both complete, addressing all planned features for the production data layer. Release 3 (semantic embeddings, hybrid search) and Release 4 (CLI, visual reports, API) follow.
+**Conclusion:** Release 1, Release 2, and Release 3 are all complete. The system now supports SIFT-based local similarity search, semantic embedding search via OpenAI-compatible endpoints, and hybrid scoring that combines both approaches. Release 4 (CLI, visual reports, API) follows.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -16,6 +17,7 @@ from vector_index import VectorIndex
 
 RATIO_THRESHOLD = 0.8
 MIN_MATCHES_FOR_SIMILARITY = 5
+SEARCH_MODE = Literal["sift", "semantic", "hybrid"]
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,8 @@ class ImageFeatureDatabase(RecordDatabase):
         ransac_threshold: float = 3.0,
         minimum_inliers: int = 4,
         vector_index: VectorIndex | None = None,
+        embedding_backend=None,
+        hybrid_weight: float = 0.5,
     ):
         super().__init__()
         self.ratio_threshold = ratio_threshold
@@ -44,6 +48,8 @@ class ImageFeatureDatabase(RecordDatabase):
         self.ransac_threshold = ransac_threshold
         self.minimum_inliers = minimum_inliers
         self.vector_index = vector_index
+        self.embedding_backend = embedding_backend
+        self.hybrid_weight = hybrid_weight
 
     def add_image_to_database(
         self,
@@ -136,81 +142,166 @@ class ImageFeatureDatabase(RecordDatabase):
         minimum_matches: int | None = None,
         ratio_threshold: float | None = None,
         require_ransac: bool | None = None,
+        mode: SEARCH_MODE = "sift",
     ) -> list[dict[str, object]]:
         if top_n is not None and top_n < 0:
             raise ValueError("top_n must be non-negative or None")
+        if mode not in ("sift", "semantic", "hybrid"):
+            raise ValueError("mode must be 'sift', 'semantic', or 'hybrid'")
         query_path = Path(query_image_path).expanduser().resolve()
         query_keypoints, query_descriptors = extract_sift_features(query_path)
         query_array = _descriptor_array(query_descriptors)
-        if query_array is None or query_array.shape[0] == 0:
-            return []
-
         required_matches = (
             self.minimum_matches if minimum_matches is None else minimum_matches
         )
         use_ransac = self.require_ransac if require_ransac is None else require_ransac
+
         results: list[dict[str, object]] = []
+
+        if mode in ("semantic", "hybrid"):
+            if self.embedding_backend is None:
+                return []
+            from embedding_backend import EmbeddingResult
+
+            try:
+                from image_loader import load_image
+                query_pil = load_image(query_path)
+                if query_pil is not None:
+                    query_embedding_result = self.embedding_backend.encode(query_pil)
+                else:
+                    query_embedding_result = None
+            except Exception:
+                query_embedding_result = None
+        else:
+            query_embedding_result = None
+
+        if mode in ("sift", "hybrid") and (query_array is None or query_array.shape[0] == 0):
+            if mode == "sift":
+                return []
+            query_embedding_result = None
+
+        if mode == "semantic" and query_embedding_result is None:
+            return []
 
         candidate_records = self._candidate_records(query_array, query_path)
         if not candidate_records:
-            return []
+            if mode == "semantic" and query_embedding_result is not None:
+                candidate_records = [
+                    record
+                    for record in self.records()
+                    if record.path != query_path and record.embedding is not None
+                ]
+            else:
+                return []
 
         for record in candidate_records:
-            candidate_array = _descriptor_array(record.descriptors)
-            if candidate_array is None or candidate_array.shape[0] == 0:
-                continue
+            result_entry: dict[str, object] = {
+                "path": str(record.path),
+                "relative_path": str(record.metadata.relative_path),
+                "filename": record.metadata.filename,
+                "sift_score": None,
+                "semantic_score": None,
+                "composite_score": None,
+                "good_matches_count": 0,
+                "ratio": 0.0,
+                "distance_avg": 0.0,
+                "ransac_verified": False,
+                "ransac_inliers": 0,
+                "ransac_ratio": 0.0,
+            }
 
-            matches = self.find_best_matches(
-                query_array,
-                candidate_array,
-                ratio_threshold=ratio_threshold,
-            )
-            if len(matches) < required_matches:
-                continue
-
-            verification = SpatialVerificationResult(False, 0, 0.0, None)
-            if use_ransac:
-                verification = self.verify_spatial_matches(
-                    query_keypoints,
-                    record.keypoints or [],
-                    matches,
-                )
-                if not verification.verified:
+            if mode in ("sift", "hybrid"):
+                candidate_array = _descriptor_array(record.descriptors)
+                if candidate_array is None or candidate_array.shape[0] == 0:
                     continue
 
-            good_match_count = len(matches)
-            match_ratio = good_match_count / query_array.shape[0]
-            average_distance = float(
-                np.mean([match.distance for match in matches])
-            )
-            composite_score = average_distance / match_ratio
-            results.append(
-                {
-                    "path": str(record.path),
-                    "relative_path": str(record.metadata.relative_path),
-                    "filename": record.metadata.filename,
+                matches = self.find_best_matches(
+                    query_array,
+                    candidate_array,
+                    ratio_threshold=ratio_threshold,
+                )
+                if len(matches) < required_matches:
+                    continue
+
+                verification = SpatialVerificationResult(False, 0, 0.0, None)
+                if use_ransac:
+                    verification = self.verify_spatial_matches(
+                        query_keypoints,
+                        record.keypoints or [],
+                        matches,
+                    )
+                    if not verification.verified:
+                        continue
+
+                good_match_count = len(matches)
+                match_ratio = good_match_count / query_array.shape[0]
+                average_distance = float(
+                    np.mean([match.distance for match in matches])
+                )
+                sift_score = average_distance / match_ratio
+                result_entry.update({
                     "good_matches_count": good_match_count,
                     "ratio": match_ratio,
                     "distance_avg": average_distance,
-                    "composite_score": composite_score,
+                    "sift_score": sift_score,
                     "ransac_verified": verification.verified,
                     "ransac_inliers": verification.inlier_count,
                     "ransac_ratio": verification.inlier_ratio,
-                }
-            )
-        if use_ransac:
+                })
+
+            if mode in ("semantic", "hybrid") and self.embedding_backend is not None:
+                if record.embedding is None:
+                    continue
+                try:
+                    query_vec = np.asarray(query_embedding_result.embedding, dtype=np.float32)
+                    cand_vec = np.asarray(record.embedding, dtype=np.float32)
+                    norm_q = np.linalg.norm(query_vec)
+                    norm_c = np.linalg.norm(cand_vec)
+                    if norm_q == 0 or norm_c == 0:
+                        semantic_dist = 1.0
+                    else:
+                        semantic_dist = 1.0 - float(
+                            np.dot(query_vec, cand_vec) / (norm_q * norm_c)
+                        )
+                    result_entry["semantic_score"] = semantic_dist
+                except Exception:
+                    if mode == "semantic":
+                        continue
+
+            if mode == "sift":
+                result_entry["composite_score"] = result_entry["sift_score"]
+            elif mode == "semantic":
+                result_entry["composite_score"] = result_entry["semantic_score"]
+            else:
+                sift_s = result_entry["sift_score"]
+                sem_s = result_entry["semantic_score"]
+                if sift_s is None or sem_s is None:
+                    continue
+                weight = self.hybrid_weight
+                result_entry["composite_score"] = (1 - weight) * sift_s + weight * sem_s
+
+            results.append(result_entry)
+
+        if mode == "semantic":
             results.sort(
-                key=lambda result: (
-                    float(-result["ransac_inliers"]),
-                    float(result["composite_score"]),
-                    str(result["path"]).casefold(),
+                key=lambda r: (
+                    float(r["semantic_score"]),
+                    str(r["path"]).casefold(),
+                )
+            )
+        elif use_ransac:
+            results.sort(
+                key=lambda r: (
+                    float(-r["ransac_inliers"]),
+                    float(r["composite_score"]),
+                    str(r["path"]).casefold(),
                 )
             )
         else:
             results.sort(
-                key=lambda result: (
-                    float(result["composite_score"]),
-                    str(result["path"]).casefold(),
+                key=lambda r: (
+                    float(r["composite_score"]),
+                    str(r["path"]).casefold(),
                 )
             )
         return results if top_n is None else results[:top_n]

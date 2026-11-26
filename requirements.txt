@@ -8,3 +8,4 @@ pytest
 
 [optional]
 qdrant-client
+openai
