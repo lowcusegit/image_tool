@@ -2,6 +2,7 @@ opencv-python
 numpy
 Pillow
 imagehash
+typer
 
 [dev]
 pytest
@@ -9,3 +10,7 @@ pytest
 [optional]
 qdrant-client
 openai
+fastapi
+uvicorn
+streamlit
+jinja2

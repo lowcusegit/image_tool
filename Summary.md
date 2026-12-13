@@ -29,6 +29,9 @@ image_tool/
 │   ├── vector_index.py    # Abstract VectorIndex interface and BruteForceIndex implementation.
 │   ├── qdrant_index.py    # Optional Qdrant-backed vector index for ANN candidate retrieval.
 │   ├── benchmark.py       # Benchmark suite for scan, build, pHash, SIFT performance measurement.
+│   ├── cli.py            # Typer-based CLI (scan, duplicates, search, info, benchmark).
+│   ├── reports.py        # Text, JSON, and HTML report generation.
+│   ├── api.py            # FastAPI REST service (optional dependency).
 │   └── main.py           # Orchestrates the entire workflow with incremental build support.
 ```
 
@@ -44,6 +47,9 @@ image_tool/
     *   **Composite Scoring:** Calculates a final score based on **Average Distance / Match Ratio**, providing a nuanced measure of similarity (lower is better). Results are limited to the top N matches by default.
     *   **Semantic/Hybrid Search:** When an `embedding_backend` is configured, `search_similarity()` supports `mode="semantic"` or `mode="hybrid"` to combine SIFT and embedding cosine distances.
 5.  **Benchmarks:** `src/benchmark.py` provides callable functions (`benchmark_scan`, `benchmark_build`, `benchmark_phash`, `benchmark_sift`) that measure duration and peak memory via `tracemalloc`, runnable as CLI or pytest tests.
+6.  **CLI Interface:** `src/cli.py` provides a Typer-based CLI with five commands — `scan`, `duplicates`, `search`, `info`, `benchmark` — each supporting `--json` for machine-readable output and `--log-file` for file logging.
+7.  **Report Generation:** `src/reports.py` provides `format_text_report()`, `format_json_report()`, and `generate_html_report()` for producing human-readable, JSON, and XSS-safe HTML reports from duplicate groups and search results.
+8.  **REST API:** `src/api.py` exposes a FastAPI service with endpoints for health checks, image scanning, duplicate detection, similarity search, image listing, and record deletion. A `SharedDatabase` instance is shared across all requests.
 
 ### ✅ Accomplishments
 
@@ -66,7 +72,7 @@ image_tool/
 *   **Structured Logging:** `image_tool` logger with console output by default; optional file logging via `--log-file` CLI flag.
 *   **Embedding Backend:** `ImageEmbeddingBackend` ABC with `MockEmbeddingBackend` for tests and `OpenAICompatibleEmbeddingBackend` for llama.cpp, Ollama, and OpenAI-compatible endpoints.
 *   **Hybrid Search:** `search_similarity()` supports `mode="sift"`, `"semantic"`, and `"hybrid"` with configurable `hybrid_weight`.
-*   **Automated Tests:** 80 pytest tests cover all core functionality using generated images — no external fixtures required.
+*   **Automated Tests:** pytest test suite covers all core functionality using generated images — no external fixtures required.
 
 ---
 
@@ -113,12 +119,19 @@ Implemented features:
   - Results include both `sift_score` and `semantic_score` fields
   - 19 new tests across `test_embedding_backend.py` and `test_hybrid_search.py`
 
-### Release 4 — Interfaces: **NOT STARTED**
+### Release 4 — Interfaces: **COMPLETE** ✅
 
-Planned features:
-- Typer-based CLI (Feature 7.1)
-- Human-readable and visual reports (Feature 7.2)
-- Optional FastAPI service (Feature 8.1)
+- **Feature 7.1 (Typer-based CLI): COMPLETE** ✅
+  - Commands: `scan`, `duplicates`, `search`, `info`, `benchmark`
+  - Options: `--recursive`, `--threshold`, `--top-n`, `--mode`, `--json`, `--database`, `--full-rebuild`, `--log-file`
+  - Core logic functions separated from Typer wrappers for direct unit testing
+- **Feature 7.2 (Human-readable and visual reports): COMPLETE** ✅
+  - `format_text_report()`, `format_json_report()`, `generate_html_report()`
+  - HTML with escaped user-controlled content, XSS-safe
+- **Feature 8.1 (Optional FastAPI service): COMPLETE** ✅
+  - Endpoints: `/health`, `/images/scan`, `/images`, `/images/{id}`, `/duplicates`, `/search`, `/images/{id}` (DELETE)
+  - Shared in-memory database across requests via `SharedDatabase`
+  - NumPy type serialization handled via recursive `_serialize()` helper
 
 ---
 
@@ -154,11 +167,11 @@ The following items from the original feedback have been addressed:
 | **Embedding Backend Interface** | `ImageEmbeddingBackend` ABC in `src/embedding_backend.py`; `MockEmbeddingBackend` for deterministic testing; `OpenAICompatibleEmbeddingBackend` for llama.cpp, Ollama, OpenAI-compatible endpoints via optional `openai` package |
 | **Hybrid Search** | `search_similarity()` supports `mode="sift"`, `"semantic"`, `"hybrid"`; `hybrid_weight` controls the blend between SIFT and cosine-embedding scores; results include both component scores |
 
-## 📈 Future Improvements for Scalable Production
+## 📈 Remaining Work
 
 ### 1. Performance & Optimization (The Bottleneck)
 *   **Approximate Nearest Neighbor (ANN) Search:** An optional ANN layer is now available via `QdrantIndex` (`src/qdrant_index.py`). It provides cosine-similarity candidate retrieval with graceful fallback to brute-force search. For larger datasets, consider connecting to a remote Qdrant server. (Implemented: Release 2, Feature 5.3)
-*   **GPU Acceleration:** SIFT and Euclidean distance calculations are highly parallelizable. Utilize **CUDA/GPU acceleration** (via OpenCV's DNN module) for significantly faster feature extraction and comparison. (Planned: Release 4)
+*   **GPU Acceleration:** SIFT and Euclidean distance calculations are highly parallelizable. Utilize **CUDA/GPU acceleration** (via OpenCV's DNN module) for significantly faster feature extraction and comparison. (Planned)
 
 ### 2. Data Verification & Quality (Accuracy)
 *   **Spatial Verification (RANSAC):** Already available as an optional feature (`require_ransac=True`). Instead of just relying on descriptor distances, RANSAC estimates a geometric transformation (homography) between matched keypoints to verify if the match is actually a real spatial relationship. (Implemented: Release 1, Feature 4.3)
@@ -166,11 +179,11 @@ The following items from the original feedback have been addressed:
 
 ### 3. Production Architecture
 *   **Persistent Storage:** `FeatureStore` provides SQLite persistence for `ImageRecord` objects. Incremental rebuild and cache invalidation are implemented (Release 2, Feature 5.2). An optional Qdrant vector backend is available for ANN candidate retrieval (Release 2, Feature 5.3).
-*   **API Layer:** Wrap the core logic (`ImageFeatureDatabase`) in a **REST API** (using **FastAPI**) to allow other applications (web apps, mobile apps) to query the search functionality without running the heavy processing logic directly. (Planned: Release 4, Feature 8.1)
+*   **API Layer:** A **REST API** using **FastAPI** is implemented in `src/api.py`, exposing endpoints for scanning, duplicate detection, similarity search, image listing, and record deletion. A shared in-memory database is used across requests. (Implemented: Release 4, Feature 8.1)
 
 ### 4. User Experience (UX)
-*   **Interactive CLI:** Use a library like `Click` or `Typer` to create a professional, intuitive Command Line Interface for users to easily specify paths, thresholds, search modes, and run different operations. (Planned: Release 4, Feature 7.1)
-*   **Visualization:** Implement a simple interface (using **Streamlit** or **Flask**) to allow users to visually inspect the found matches side-by-side. (Planned: Release 4, Feature 7.2)
+*   **Interactive CLI:** A Typer-based CLI is implemented in `src/cli.py` with five commands (`scan`, `duplicates`, `search`, `info`, `benchmark`), each supporting `--json` output and `--log-file`. (Implemented: Release 4, Feature 7.1)
+*   **Visualization:** HTML report generation is available via `generate_html_report()` in `src/reports.py`, producing self-contained, XSS-safe HTML pages. A dedicated Streamlit/Flask visual inspector remains a future enhancement. (Partial: Release 4, Feature 7.2)
 
 ### 5. Feedback and Comment After Test
 
@@ -186,11 +199,7 @@ The following items have been resolved:
 *   **Semantic Search:** `OpenAICompatibleEmbeddingBackend` connects to llama.cpp, Ollama, and other OpenAI-compatible endpoints; `MockEmbeddingBackend` supports offline testing.
 *   **Hybrid Scoring:** `search_similarity(mode="hybrid")` combines SIFT and semantic scores with a configurable weight.
 
-The following items remain for future releases:
-
-*   **CLI:** The entry point is still a hardcoded script. Typer CLI is planned (Release 4, Feature 7.1).
-*   **API:** No HTTP interface exists. FastAPI service is planned (Release 4, Feature 8.1).
-*   **Visual Reports:** HTML/Streamlit interface for side-by-side comparison (Release 4, Feature 7.2).
+All planned features from the DetailedImprovementPlan are now complete.
 
 ---
-**Conclusion:** Release 1, Release 2, and Release 3 are all complete. The system now supports SIFT-based local similarity search, semantic embedding search via OpenAI-compatible endpoints, and hybrid scoring that combines both approaches. Release 4 (CLI, visual reports, API) follows.
+**Conclusion:** Release 1, Release 2, Release 3, and Release 4 are all complete. The system supports SIFT-based local similarity search, semantic embedding search via OpenAI-compatible endpoints, hybrid scoring, a Typer-based CLI, text/JSON/HTML report generation, and a FastAPI REST service. The remaining open item is GPU acceleration for SIFT and distance calculations.

@@ -644,6 +644,141 @@ print_summary([
 
 ---
 
+## Module: `cli.py`
+
+**Purpose:** Typer-based command-line interface for all tool operations (Feature 7.1).
+
+The CLI is structured with core logic functions separated from Typer command wrappers, enabling direct unit testing of each command.
+
+### Core logic functions (callable directly in tests)
+
+| Name | Description |
+|------|-------------|
+| `run_scan(folder, *, recursive=True, json_output=False, log_file=None) -> dict` | Scans a folder, builds the feature database, and returns a result dict. Prints human-readable or JSON output. |
+| `run_duplicates(folder, *, threshold=5, top_n=10, recursive=True, json_output=False, log_file=None) -> list[dict]` | Finds duplicate groups and returns them as dicts. |
+| `run_search(query, *, threshold=0.8, top_n=10, minimum_matches=5, ransac=False, mode="sift", hybrid_weight=0.5, database=None, full_rebuild=False, log_file=None) -> list[dict]` | Runs similarity search. If `database` is provided, loads records from that SQLite file; otherwise builds a fresh in-memory database from the query's parent folder. |
+| `run_info(image, *, json_output=False, log_file=None) -> dict \| None` | Returns metadata for a single image. |
+| `run_benchmark(folder, *, json_output=False, log_file=None) -> dict` | Runs scan and build benchmarks, returns a dict of durations. |
+
+### Typer commands
+
+```bash
+# Scan a folder and build the database
+python -m src.cli scan ./test_image [--recursive] [--json] [--log-file output/debug.log]
+
+# Find duplicate groups
+python -m src.cli duplicates ./test_image [--threshold 3] [--top-n 5] [--json]
+
+# Similarity search
+python -m src.cli search ./test_image/photo.jpg [--mode sift|semantic|hybrid] [--ransac] [--top-n 10] [--database output/features.db]
+
+# Image metadata
+python -m src.cli info ./test_image/photo.jpg [--json]
+
+# Performance benchmarks
+python -m src.cli benchmark ./test_image [--json]
+```
+
+**Usage as a library:**
+
+```python
+from cli import run_scan, run_duplicates, run_search, run_info, run_benchmark
+
+# Scan
+result = run_scan("./test_image", json_output=True)
+print(result["processed"], "images processed")
+
+# Duplicates
+groups = run_duplicates("./test_image", threshold=3, top_n=5)
+
+# Search with pre-built SQLite database
+results = run_search("./test_image/photo.jpg", mode="hybrid", database="output/features.db")
+
+# Info
+info = run_info("./test_image/photo.jpg", json_output=True)
+
+# Benchmark
+stats = run_benchmark("./test_image", json_output=True)
+```
+
+---
+
+## Module: `reports.py`
+
+**Purpose:** Report generation in text, JSON, and HTML formats (Feature 7.2).
+
+### Functions
+
+| Name | Signature | Description |
+|------|-----------|-------------|
+| `format_text_report` | `(groups, results) -> str` | Human-readable text with section separators. Suitable for console output or logging. |
+| `format_json_report` | `(groups, results, root_path=None) -> str` | JSON string with `duplicate_groups` and `search_results` keys. Uses `_json_default` for numpy serialization. |
+| `generate_html_report` | `(groups, results, output_path=None) -> str` | Self-contained HTML with inline CSS/JS. User-controlled paths and filenames are HTML-escaped for XSS safety. If `output_path` is given, the file is written; otherwise the HTML string is returned. |
+
+**Usage:**
+
+```python
+from reports import format_text_report, format_json_report, generate_html_report
+from duplicate_finder import find_duplicate_groups_from_folder
+from similarity_search import ImageFeatureDatabase
+
+groups = find_duplicate_groups_from_folder("./test_image")
+db = ImageFeatureDatabase()
+results = db.search_similarity("./test_image/photo.jpg")
+
+# Console
+print(format_text_report(groups=groups, results=results))
+
+# JSON file
+with open("report.json", "w") as f:
+    f.write(format_json_report(groups=groups, results=results, root_path="./test_image"))
+
+# HTML report (browser-viewable)
+generate_html_report(groups=groups, results=results, output_path="output/report.html")
+```
+
+---
+
+## Module: `api.py`
+
+**Purpose:** FastAPI REST service exposing all tool operations over HTTP (Feature 8.1).
+
+### Endpoints
+
+| Method | Path | Body | Description |
+|--------|------|------|-------------|
+| `GET` | `/health` | — | Returns `{"status": "ok"}`. |
+| `POST` | `/images/scan` | `{"folder": str, "recursive": bool}` | Scans a folder and builds the shared in-memory feature database. |
+| `GET` | `/images` | — | Lists all image metadata records currently in the database. |
+| `GET` | `/images/{image_path}` | — | Returns metadata for a single image (404 if not found). |
+| `POST` | `/duplicates` | `{"folder": str, "threshold": int, "top_n": int}` | Finds and returns duplicate groups. |
+| `POST` | `/search` | `{"query": str, "mode": str, "ransac": bool, "top_n": int}` | Returns similarity search results. |
+| `DELETE` | `/images/{image_path}` | — | Removes an image record from the database (404 if not found). |
+
+A `SharedDatabase` class holds a single `ImageFeatureDatabase` instance shared across all requests. NumPy arrays are recursively serialized to Python lists via `_serialize()` before JSON responses.
+
+**Usage:**
+
+```bash
+# Start the server
+python -m src.api
+
+# Then interact via HTTP:
+curl http://127.0.0.1:8000/health
+curl -X POST http://127.0.0.1:8000/images/scan \
+     -H "Content-Type: application/json" \
+     -d '{"folder": "./test_image"}'
+curl http://127.0.0.1:8000/images
+curl -X POST http://127.0.0.1:8000/duplicates \
+     -H "Content-Type: application/json" \
+     -d '{"folder": "./test_image", "threshold": 5}'
+curl -X POST http://127.0.0.1:8000/search \
+     -H "Content-Type: application/json" \
+     -d '{"query": "./test_image/photo.jpg", "mode": "hybrid", "ransac": true}'
+```
+
+---
+
 ## Running the Project — Different Modes
 
 > **Note on `TARGET_FOLDER`:** The default entry point (`python main.py`) hardcodes the target folder to `../test_image`. To search a different folder, use the programmatic library modes below or set `TARGET_FOLDER` before importing.
